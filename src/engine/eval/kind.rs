@@ -9,10 +9,13 @@ pub enum EvalKind {
 }
 
 impl EvalKind {
+    #[must_use]
     pub fn from_uci_value(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "material" | "classic" => Some(Self::Material),
-            "nnue" => Some(Self::Nnue),
+        match s.trim() {
+            s if s.eq_ignore_ascii_case("material") || s.eq_ignore_ascii_case("classic") => {
+                Some(Self::Material)
+            }
+            s if s.eq_ignore_ascii_case("nnue") => Some(Self::Nnue),
             _ => None,
         }
     }

@@ -22,8 +22,9 @@ pub struct TTEntry {
 }
 
 impl TTEntry {
-    pub fn empty() -> Self {
-        TTEntry {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
             key: 0,
             best_move: None,
             depth: 0,
@@ -49,11 +50,12 @@ unsafe impl Sync for TranspositionTable {}
 unsafe impl Send for TranspositionTable {}
 
 impl TranspositionTable {
+    #[must_use]
     pub fn new(size_mb: usize) -> Self {
         let entry_size = std::mem::size_of::<TTEntry>();
         let num_entries = (size_mb * 1024 * 1024) / entry_size;
         let size = num_entries.next_power_of_two() / 2;
-        TranspositionTable {
+        Self {
             entries: UnsafeCell::new((0..size).map(|_| TTEntry::empty()).collect()),
             size,
             age: AtomicU8::new(0),
@@ -61,7 +63,7 @@ impl TranspositionTable {
     }
 
     #[inline]
-    fn index(&self, key: u64) -> usize {
+    const fn index(&self, key: u64) -> usize {
         (key as usize) & (self.size - 1)
     }
 

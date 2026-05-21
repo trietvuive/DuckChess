@@ -1,6 +1,6 @@
 //! Quantized NNUE evaluation with SIMD acceleration.
 //!
-//! **Architecture**: `(768 → HIDDEN_SIZE) × 2 → 1` with SCReLU activation.
+//! **Architecture**: `(768 → HIDDEN_SIZE) × 2 → 1` with `SCReLU` activation.
 //!
 //! **Quantization** (bullet-lib compatible):
 //! - Feature layer: i16 weights/biases at scale QA = 255
@@ -124,7 +124,7 @@ fn read_i32(off: &mut usize) -> i32 {
 ///
 /// Must match bullet's `Chess768` layout:
 ///   `color_offset + piece_type * 64 + square`
-/// where color_offset is 0 for own pieces and 384 for opponent pieces,
+/// where `color_offset` is 0 for own pieces and 384 for opponent pieces,
 /// and the square is rank-mirrored for Black's perspective.
 #[inline]
 fn feature_index(role: Role, piece_color: Color, square: Square, perspective: Color) -> usize {
@@ -174,11 +174,11 @@ fn refresh_accumulator(pos: &Chess, perspective: Color) -> Vec<i16> {
 ///
 /// Quantized inference pipeline:
 /// 1. Refresh accumulators for both perspectives.
-/// 2. SCReLU activation: `clamp(x, 0, QA)²`
+/// 2. `SCReLU` activation: `clamp(x, 0, QA)²`
 /// 3. Dot product with output weights (us + them halves).
 /// 4. Add output bias (scaled up by QA to match).
 /// 5. Divide by `QA² × QB` and multiply by `EVAL_SCALE`.
-pub(crate) fn raw_stm_nnue(pos: &Chess) -> i32 {
+pub(super) fn raw_stm_nnue(pos: &Chess) -> i32 {
     let white_acc = refresh_accumulator(pos, Color::White);
     let black_acc = refresh_accumulator(pos, Color::Black);
 
@@ -195,10 +195,10 @@ pub(crate) fn raw_stm_nnue(pos: &Chess) -> i32 {
 
     // us_dot and them_dot are at scale QA² × QB.
     // out_bias is at scale QA × QB — multiply by QA to match.
-    let raw = us_dot + them_dot + w.out_bias * QA as i32;
+    let raw = us_dot + them_dot + w.out_bias * i32::from(QA);
 
     // Convert to centipawns: raw / (QA² × QB) × EVAL_SCALE
     // Use i64 to avoid overflow with large trained-net activations.
-    let divisor = QA as i64 * QA as i64 * QB as i64;
-    (raw as i64 * EVAL_SCALE as i64 / divisor) as i32
+    let divisor = i64::from(QA) * i64::from(QA) * i64::from(QB);
+    (i64::from(raw) * i64::from(EVAL_SCALE) / divisor) as i32
 }

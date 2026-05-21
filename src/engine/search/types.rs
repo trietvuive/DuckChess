@@ -69,7 +69,8 @@ pub struct SearchContext {
 
 impl SearchContext {
     /// Negate bounds for recursive call.
-    pub fn negate(self) -> Self {
+    #[must_use]
+    pub const fn negate(self) -> Self {
         Self {
             alpha: -self.beta,
             beta: -self.alpha,
@@ -78,7 +79,8 @@ impl SearchContext {
     }
 
     /// Increment ply for recursive descent.
-    pub fn next_ply(self) -> Self {
+    #[must_use]
+    pub const fn next_ply(self) -> Self {
         Self {
             ply: self.ply + 1,
             ..self
@@ -86,7 +88,8 @@ impl SearchContext {
     }
 
     /// Decrement depth by 1 for normal recursive calls.
-    pub fn descend(self) -> Self {
+    #[must_use]
+    pub const fn descend(self) -> Self {
         Self {
             depth: self.depth - 1,
             ..self

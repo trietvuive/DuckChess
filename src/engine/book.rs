@@ -48,29 +48,34 @@ impl OpeningBook {
     }
 
     /// Check if a position is in the book (has any entry).
+    #[must_use]
     pub fn contains(&self, pos: &shakmaty::Chess) -> bool {
         let key = position_hash(pos);
         self.entries.contains_key(&key)
     }
 
     /// Probe the book for the current position. Returns a random legal book move if any.
+    #[must_use]
     pub fn probe(&self, pos: &shakmaty::Chess) -> Option<shakmaty::Move> {
-        let key = position_hash(pos);
-        let moves = self.entries.get(&key)?;
-        if moves.is_empty() {
-            return None;
-        }
-        let idx = rand::random_range(0..moves.len());
-        let uci_move = moves.get(idx)?;
-        let uci: shakmaty::uci::UciMove = uci_move.parse().ok()?;
-        let mv = uci.to_move(pos).ok()?;
-        if pos.is_legal(&mv) { Some(mv) } else { None }
+        let moves = self
+            .entries
+            .get(&position_hash(pos))
+            .filter(|moves| !moves.is_empty())?;
+        let uci_move = moves.get(rand::random_range(0..moves.len()))?;
+        let mv = uci_move
+            .parse::<shakmaty::uci::UciMove>()
+            .ok()?
+            .to_move(pos)
+            .ok()?;
+        pos.is_legal(&mv).then_some(mv)
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

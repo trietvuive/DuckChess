@@ -1,8 +1,8 @@
 use crate::engine::search::SearchLimits;
 use vampirc_uci::uci::{UciSearchControl, UciTimeControl};
 
-/// Build SearchLimits from vampirc-parsed go command (time_control, search_control).
-pub(crate) fn go_to_limits(
+/// Build `SearchLimits` from vampirc-parsed go command (`time_control`, `search_control`).
+pub fn go_to_limits(
     time_control: Option<&UciTimeControl>,
     search_control: Option<&UciSearchControl>,
 ) -> SearchLimits {
@@ -44,7 +44,7 @@ fn duration_to_millis(d: &vampirc_uci::Duration) -> u64 {
 }
 
 /// If the line contains "multipv N", return Some(N) clamped to 1..=5.
-pub(crate) fn parse_multipv_from_line(line: &str) -> Option<u32> {
+pub fn parse_multipv_from_line(line: &str) -> Option<u32> {
     let line = line.to_lowercase();
     let mut rest = line.as_str();
     while let Some(idx) = rest.find("multipv") {
@@ -59,7 +59,7 @@ pub(crate) fn parse_multipv_from_line(line: &str) -> Option<u32> {
 }
 
 /// Parse `go` tokens (after `go`) into limits; used by the manual `cmd_go` path.
-pub(crate) fn limits_from_go_tokens(parts: &[&str], default_multipv: u32) -> SearchLimits {
+pub fn limits_from_go_tokens(parts: &[&str], default_multipv: u32) -> SearchLimits {
     let mut limits = SearchLimits {
         multi_pv: default_multipv,
         ..SearchLimits::default()

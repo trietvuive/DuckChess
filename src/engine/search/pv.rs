@@ -24,22 +24,23 @@ pub(super) fn get_hash(pos: &Chess) -> u64 {
 /// not verify that every hop was a PV node when stored, so lines can be imperfect if entries were
 /// replaced or came from cut nodes.
 ///
-/// - **`pos`**: root (or sub-root after a MultiPV first move) to start walking from.
+/// - **`pos`**: root (or sub-root after a `MultiPV` first move) to start walking from.
 /// - **`max_ply`**: hard cap on PV length; callers usually pass something on the order of search depth.
 pub(super) fn get_pv_from_tt(tt: &TranspositionTable, pos: &Chess, max_ply: usize) -> Vec<Move> {
     let mut pv = Vec::with_capacity(max_ply.min(MAX_DEPTH as usize));
     let mut cur = pos.clone();
     for _ in 0..max_ply {
-        let entry = match tt.probe(get_hash(&cur)) {
-            Some(e) if e.best_move.is_some() => e,
-            _ => break,
+        let Some(entry) = tt.probe(get_hash(&cur)).filter(|e| e.best_move.is_some()) else {
+            break;
         };
-        let mv = entry.best_move.unwrap();
+        let Some(mv) = entry.best_move else {
+            break;
+        };
         pv.push(mv.clone());
-        cur = match cur.play(&mv) {
-            Ok(p) => p,
-            Err(_) => break,
+        let Ok(next) = cur.play(&mv) else {
+            break;
         };
+        cur = next;
         if cur.is_game_over() {
             break;
         }
@@ -54,9 +55,9 @@ pub(super) fn format_score(score: i32) -> String {
         } else {
             -(MATE_SCORE + score) / 2
         };
-        format!("mate {}", mate_in)
+        format!("mate {mate_in}")
     } else {
-        format!("cp {}", score)
+        format!("cp {score}")
     }
 }
 
@@ -71,7 +72,7 @@ pub(super) fn format_info(
     pv: &[Move],
 ) -> String {
     let nps = if elapsed_ms > 0 {
-        (total_nodes as u128 * 1000) / elapsed_ms
+        (u128::from(total_nodes) * 1000) / elapsed_ms
     } else {
         0
     };
@@ -127,6 +128,6 @@ pub(super) fn report_info(
         score,
         pv,
     );
-    println!("{}", info);
+    println!("{info}");
     std::io::Write::flush(&mut std::io::stdout()).unwrap();
 }

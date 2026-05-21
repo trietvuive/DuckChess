@@ -1,6 +1,6 @@
 //! EPD format opening book reader.
 
-use shakmaty::{CastlingMode, Chess, fen::Fen};
+use shakmaty::{CastlingMode, fen::Fen};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -24,16 +24,16 @@ impl EpdReader {
             }
 
             // EPD format: FEN + optional ops after semicolon. We just need the FEN part.
-            let fen_part = trimmed.split(';').next().unwrap_or(trimmed).trim();
+            let fen_part = trimmed
+                .split_once(';')
+                .map_or(trimmed, |(fen, _)| fen)
+                .trim();
 
-            // Parse FEN to position
-            let fen: Fen = match fen_part.parse() {
-                Ok(f) => f,
-                Err(_) => continue,
+            let Ok(fen) = fen_part.parse::<Fen>() else {
+                continue;
             };
-            let pos: Chess = match fen.into_position(CastlingMode::Standard) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let Ok(pos) = fen.into_position(CastlingMode::Standard) else {
+                continue;
             };
 
             // Store position with empty move list (EPD is positions only)

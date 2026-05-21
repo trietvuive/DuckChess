@@ -4,8 +4,15 @@ use shakmaty::{Bitboard, Chess, Color, Position, Role, Square, attacks};
 
 use super::common::stm_from_white_pov;
 
+const MOBILITY_ROLES: [(Role, i32); 4] = [
+    (Role::Knight, 4),
+    (Role::Bishop, 5),
+    (Role::Rook, 2),
+    (Role::Queen, 1),
+];
+
 #[inline]
-fn piece_value(role: Role) -> i32 {
+const fn piece_value(role: Role) -> i32 {
     match role {
         Role::Pawn => 100,
         Role::Knight => 320,
@@ -24,14 +31,7 @@ fn mobility(pos: &Chess, color: Color) -> i32 {
     let friendly = board.by_color(color);
     let mut score = 0i32;
 
-    const ROLES: [(Role, i32); 4] = [
-        (Role::Knight, 4),
-        (Role::Bishop, 5),
-        (Role::Rook, 2),
-        (Role::Queen, 1),
-    ];
-
-    for &(role, weight) in &ROLES {
+    for &(role, weight) in &MOBILITY_ROLES {
         let pieces = board.by_role(role) & friendly;
         for sq in pieces {
             let att = match role {
@@ -49,7 +49,7 @@ fn mobility(pos: &Chess, color: Color) -> i32 {
 
 /// Material + mobility in centipawns from the **side to move** perspective, **before** shared
 /// [`super::common::finalize_leaf`] (no tempo).
-pub(crate) fn raw_stm_material(pos: &Chess) -> i32 {
+pub(super) fn raw_stm_material(pos: &Chess) -> i32 {
     let board = pos.board();
     let mut white_pov = 0i32;
     for sq in Square::ALL {

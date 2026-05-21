@@ -85,7 +85,7 @@ impl Searcher {
         self.search_moves(pos, &legals, tt_move, ctx)
     }
 
-    fn check_early_exits(&self, ply: usize, alpha: i32, beta: i32) -> Option<i32> {
+    const fn check_early_exits(&self, ply: usize, alpha: i32, beta: i32) -> Option<i32> {
         let mate_value = MATE_SCORE - ply as i32;
 
         if alpha >= mate_value {
@@ -118,14 +118,14 @@ impl Searcher {
         }
 
         match entry.flag {
-            TTFlag::Exact => Some(entry.score as i32),
-            TTFlag::LowerBound if entry.score as i32 >= beta => {
+            TTFlag::Exact => Some(i32::from(entry.score)),
+            TTFlag::LowerBound if i32::from(entry.score) >= beta => {
                 self.stats.tt_cutoffs += 1;
-                Some(entry.score as i32)
+                Some(i32::from(entry.score))
             }
-            TTFlag::UpperBound if (entry.score as i32) <= alpha => {
+            TTFlag::UpperBound if i32::from(entry.score) <= alpha => {
                 self.stats.tt_cutoffs += 1;
-                Some(entry.score as i32)
+                Some(i32::from(entry.score))
             }
             _ => None,
         }
@@ -182,7 +182,7 @@ impl Searcher {
         }
     }
 
-    fn score_terminal(&self, in_check: bool, ply: usize) -> i32 {
+    const fn score_terminal(&self, in_check: bool, ply: usize) -> i32 {
         if in_check {
             -MATE_SCORE + ply as i32
         } else {
@@ -280,7 +280,7 @@ impl Searcher {
         score
     }
 
-    fn calculate_lmr_reduction(
+    const fn calculate_lmr_reduction(
         &self,
         depth: i32,
         move_index: usize,
@@ -337,9 +337,9 @@ impl Searcher {
 
         if let Some(entry) = self.tt.probe(hash).filter(|e| e.depth >= 0) {
             match entry.flag {
-                TTFlag::Exact => return entry.score as i32,
-                TTFlag::LowerBound if entry.score as i32 >= beta => return beta,
-                TTFlag::UpperBound if entry.score as i32 <= alpha => return alpha,
+                TTFlag::Exact => return i32::from(entry.score),
+                TTFlag::LowerBound if i32::from(entry.score) >= beta => return beta,
+                TTFlag::UpperBound if i32::from(entry.score) <= alpha => return alpha,
                 _ => {}
             }
         }
@@ -358,7 +358,7 @@ impl Searcher {
             alpha = stand_pat;
         }
 
-        for mv in pos.legal_moves().iter() {
+        for mv in &pos.legal_moves() {
             if self.should_stop() {
                 return best_score;
             }

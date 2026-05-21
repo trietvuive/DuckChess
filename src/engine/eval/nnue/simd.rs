@@ -2,11 +2,11 @@
 //!
 //! Provides vectorized implementations for:
 //! - i16 vector add/sub (accumulator updates)
-//! - SCReLU dot product (output layer computation)
+//! - `SCReLU` dot product (output layer computation)
 //!
 //! Automatically selects the best available instruction set:
-//! - x86_64: AVX2 (runtime detected), scalar fallback
-//! - aarch64: NEON (always available on AArch64)
+//! - `x86_64`: AVX2 (runtime detected), scalar fallback
+//! - aarch64: NEON (always available on `AArch64`)
 //! - Other: scalar fallback
 
 use super::QA;
@@ -58,7 +58,7 @@ pub fn vec_sub_i16(dst: &mut [i16], src: &[i16]) {
     scalar::vec_sub(dst, src);
 }
 
-/// SCReLU dot product: `Σ clamp(acc[i], 0, QA)² × weights[i]`.
+/// `SCReLU` dot product: `Σ clamp(acc[i], 0, QA)² × weights[i]`.
 ///
 /// The result is in quantized units at scale QA² × QB. The caller divides by
 /// `QA² × QB` (and applies `EVAL_SCALE`) to get centipawns.
@@ -105,8 +105,8 @@ mod scalar {
     pub fn screlu_dot(acc: &[i16], weights: &[i16]) -> i32 {
         let mut sum: i32 = 0;
         for (&a, &w) in acc.iter().zip(weights) {
-            let clamped = a.clamp(0, QA) as i32;
-            sum += clamped * clamped * w as i32;
+            let clamped = i32::from(a.clamp(0, QA));
+            sum += clamped * clamped * i32::from(w);
         }
         sum
     }
@@ -229,7 +229,10 @@ mod avx2 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use std::arch::aarch64::*;
+    use std::arch::aarch64::{
+        vaddq_s16, vaddvq_s32, vdupq_n_s16, vdupq_n_s32, vget_high_s16, vget_low_s16, vld1q_s16,
+        vmaxq_s16, vminq_s16, vmlaq_s32, vmovl_s16, vmulq_s32, vst1q_s16, vsubq_s16,
+    };
 
     use super::QA;
 
@@ -274,7 +277,7 @@ mod neon {
         }
     }
 
-    /// SCReLU dot product using i32 widening via NEON.
+    /// `SCReLU` dot product using i32 widening via NEON.
     ///
     /// Uses `vmovl_s16` to widen i16 → i32, then `vmulq_s32` + `vmlaq_s32`
     /// for overflow-safe `clamped² × weight` computation.
@@ -307,8 +310,8 @@ mod neon {
             let mut result = vaddvq_s32(sum);
 
             while i < len {
-                let c = (*acc.get_unchecked(i)).clamp(0, QA) as i32;
-                result += c * c * *weights.get_unchecked(i) as i32;
+                let c = i32::from((*acc.get_unchecked(i)).clamp(0, QA));
+                result += c * c * i32::from(*weights.get_unchecked(i));
                 i += 1;
             }
             result
@@ -363,8 +366,8 @@ mod tests {
             .iter()
             .zip(&weights)
             .map(|(&a, &w)| {
-                let c = a.clamp(0, qa) as i32;
-                c * c * w as i32
+                let c = i32::from(a.clamp(0, qa));
+                c * c * i32::from(w)
             })
             .sum();
 
@@ -375,7 +378,7 @@ mod tests {
     fn test_screlu_dot_negative_weights() {
         let acc = vec![QA; 16];
         let weights = vec![-10i16; 16];
-        let expected = 16 * (QA as i32) * (QA as i32) * (-10i32);
+        let expected = 16 * i32::from(QA) * i32::from(QA) * (-10i32);
         assert_eq!(screlu_dot(&acc, &weights), expected);
     }
 

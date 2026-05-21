@@ -1,6 +1,6 @@
-//! NNUE training binary using bullet_lib.
+//! NNUE training binary using `bullet_lib`.
 //!
-//! Requires the `train` feature (which pulls in bullet_lib):
+//! Requires the `train` feature (which pulls in `bullet_lib`):
 //!
 //! ```bash
 //! cargo run --bin train_nnue --features train --release -- \
@@ -26,7 +26,7 @@
 //! cargo run --bin train_nnue --features train -- --plot checkpoints/duckchess_nnue-60/log.txt
 //! ```
 //!
-//! Architecture: `(768 → 256) × 2 → 1` with SCReLU, dual perspective.
+//! Architecture: `(768 → 256) × 2 → 1` with `SCReLU`, dual perspective.
 
 #[cfg(feature = "train")]
 use bullet_lib::{

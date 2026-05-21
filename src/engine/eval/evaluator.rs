@@ -14,21 +14,24 @@ pub struct Evaluator {
 }
 
 impl Evaluator {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             backend: EvalKind::default(),
         }
     }
 
-    pub fn backend(&self) -> EvalKind {
+    #[must_use]
+    pub const fn backend(&self) -> EvalKind {
         self.backend
     }
 
-    pub fn set_backend(&mut self, backend: EvalKind) {
+    pub const fn set_backend(&mut self, backend: EvalKind) {
         self.backend = backend;
     }
 
     /// Full static evaluation (centipawns, side to move), including shared [`finalize_leaf`].
+    #[must_use]
     pub fn evaluate(&self, pos: &Chess) -> i32 {
         let raw_stm = match self.backend {
             EvalKind::Material => material::raw_stm_material(pos),

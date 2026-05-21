@@ -10,7 +10,7 @@ pub(super) struct KillerMoves {
 
 impl KillerMoves {
     pub(super) fn new() -> Self {
-        KillerMoves {
+        Self {
             moves: vec![[None, None]; MAX_DEPTH as usize],
         }
     }
@@ -33,25 +33,25 @@ pub(super) struct HistoryTable {
 }
 
 impl HistoryTable {
-    pub(super) fn new() -> Self {
-        HistoryTable {
+    pub(super) const fn new() -> Self {
+        Self {
             table: [[0; 64]; 64],
         }
     }
 
     pub(super) fn add(&mut self, mv: &Move, depth: i32) {
-        let from = mv.from().map(|s| s as usize).unwrap_or(0);
+        let from = mv.from().map_or(0, |s| s as usize);
         let to = mv.to() as usize;
         self.table[from][to] += depth * depth;
     }
 
     pub(super) fn get(&self, mv: &Move) -> i32 {
-        let from = mv.from().map(|s| s as usize).unwrap_or(0);
+        let from = mv.from().map_or(0, |s| s as usize);
         let to = mv.to() as usize;
         self.table[from][to]
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(super) const fn clear(&mut self) {
         self.table = [[0; 64]; 64];
     }
 }
@@ -87,13 +87,12 @@ pub(super) fn mvv_lva(pos: &Chess, mv: &Move) -> i32 {
     let victim = pos
         .board()
         .piece_at(mv.to())
-        .map(|p| role_value(p.role))
-        .unwrap_or(0);
+        .map_or(0, |p| role_value(p.role));
     let attacker = role_value(mv.role());
     victim * 10 - attacker
 }
 
-fn role_value(role: shakmaty::Role) -> i32 {
+const fn role_value(role: shakmaty::Role) -> i32 {
     match role {
         shakmaty::Role::Pawn => 100,
         shakmaty::Role::Knight => 320,

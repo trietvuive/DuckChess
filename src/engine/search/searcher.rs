@@ -24,7 +24,7 @@ pub struct Searcher {
     pub(super) time_limit: Option<Duration>,
     pub(super) node_limit: Option<u64>,
     evaluator: Evaluator,
-    /// UCI MultiPV default (clamped 1..=5 when set); per-`go` may still override via [`SearchLimits`].
+    /// UCI `MultiPV` default (clamped 1..=5 when set); per-`go` may still override via [`SearchLimits`].
     pub(super) multi_pv: u32,
     /// Opening book from UCI `BookPath` (PGN load).
     book: Option<OpeningBook>,
@@ -43,8 +43,9 @@ pub struct Searcher {
 }
 
 impl Searcher {
+    #[must_use]
     pub fn new() -> Self {
-        Searcher {
+        Self {
             tt: Arc::new(TranspositionTable::default()),
             killers: KillerMoves::new(),
             history: HistoryTable::new(),
@@ -74,11 +75,12 @@ impl Searcher {
     }
 
     /// UCI `OwnBook`: use opening book on search when loaded.
-    pub fn set_own_book(&mut self, enabled: bool) {
+    pub const fn set_own_book(&mut self, enabled: bool) {
         self.own_book = enabled;
     }
 
-    pub fn own_book(&self) -> bool {
+    #[must_use]
+    pub const fn own_book(&self) -> bool {
         self.own_book
     }
 
@@ -87,16 +89,18 @@ impl Searcher {
         self.multi_pv = n.clamp(1, 5);
     }
 
-    pub fn multi_pv(&self) -> u32 {
+    #[must_use]
+    pub const fn multi_pv(&self) -> u32 {
         self.multi_pv
     }
 
     /// UCI `Eval`: material vs NNUE (shared leaf pipeline in [`Evaluator`]).
-    pub fn set_eval_kind(&mut self, kind: EvalKind) {
+    pub const fn set_eval_kind(&mut self, kind: EvalKind) {
         self.evaluator.set_backend(kind);
     }
 
-    pub fn eval_kind(&self) -> EvalKind {
+    #[must_use]
+    pub const fn eval_kind(&self) -> EvalKind {
         self.evaluator.backend()
     }
 
@@ -105,15 +109,18 @@ impl Searcher {
         self.randomness = cp.min(200);
     }
 
-    pub fn randomness(&self) -> u32 {
+    #[must_use]
+    pub const fn randomness(&self) -> u32 {
         self.randomness
     }
 
     /// Static evaluation (centipawns, side to move).
+    #[must_use]
     pub fn evaluate_position(&self, pos: &Chess) -> i32 {
         self.evaluator.evaluate(pos)
     }
 
+    #[must_use]
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         self.stop.clone()
     }
@@ -127,7 +134,8 @@ impl Searcher {
         self.num_threads = n.clamp(1, 256);
     }
 
-    pub fn threads(&self) -> usize {
+    #[must_use]
+    pub const fn threads(&self) -> usize {
         self.num_threads
     }
 
@@ -145,8 +153,7 @@ impl Searcher {
             let nodes = self
                 .global_nodes
                 .as_ref()
-                .map(|gn| gn.load(Ordering::Relaxed))
-                .unwrap_or(self.stats.nodes);
+                .map_or(self.stats.nodes, |gn| gn.load(Ordering::Relaxed));
             if nodes >= limit {
                 return true;
             }
@@ -164,10 +171,10 @@ impl Searcher {
     pub(super) fn total_nodes(&self) -> u64 {
         self.global_nodes
             .as_ref()
-            .map(|gn| gn.load(Ordering::Relaxed))
-            .unwrap_or(self.stats.nodes)
+            .map_or(self.stats.nodes, |gn| gn.load(Ordering::Relaxed))
     }
 
+    #[must_use]
     pub fn calculate_time(&self, limits: &SearchLimits, side: Color) -> Option<Duration> {
         if limits.infinite {
             return None;
@@ -185,7 +192,7 @@ impl Searcher {
             Color::White => limits.winc.unwrap_or(0),
             Color::Black => limits.binc.unwrap_or(0),
         };
-        let moves_to_go = limits.movestogo.unwrap_or(30) as u64;
+        let moves_to_go = u64::from(limits.movestogo.unwrap_or(30));
         let time_for_move = time / moves_to_go + inc / 2;
         Some(Duration::from_millis(time_for_move.min(time / 2)))
     }
@@ -284,7 +291,7 @@ impl Searcher {
 
                 let randomness = self.randomness;
                 s.spawn(move || {
-                    let mut worker = Searcher {
+                    let mut worker = Self {
                         tt,
                         killers: KillerMoves::new(),
                         history: HistoryTable::new(),
@@ -326,45 +333,7 @@ impl Searcher {
                 break;
             }
 
-            if !use_explicit_root {
-                let (mut alpha, mut beta) = if depth >= 4 {
-                    (best_score - 50, best_score + 50)
-                } else {
-                    (-INFINITY, INFINITY)
-                };
-
-                let mut score = best_score;
-                loop {
-                    if self.should_stop() {
-                        break;
-                    }
-                    let s = self.negamax(pos, depth, alpha, beta, 0, true);
-                    if self.should_stop() {
-                        break;
-                    }
-                    if s <= alpha {
-                        alpha = -INFINITY;
-                    } else if s >= beta {
-                        beta = INFINITY;
-                    } else {
-                        score = s;
-                        break;
-                    }
-                }
-
-                if self.should_stop() {
-                    break;
-                }
-
-                best_score = score;
-                let hash = get_hash(pos);
-                if let Some(entry) = self.tt.probe(hash).filter(|e| e.best_move.is_some()) {
-                    best_move = entry.best_move;
-                }
-
-                let pv = self.get_pv_from_tt(pos, depth as usize + 1);
-                self.report_info(depth, 1, best_score, &pv);
-            } else {
+            if use_explicit_root {
                 let legals = pos.legal_moves();
                 let ordered = self.order_moves(pos, &legals, None, 0);
                 let mut root_scores: Vec<(Move, i32)> = Vec::with_capacity(ordered.len());
@@ -407,6 +376,44 @@ impl Searcher {
                     pv.extend(rest);
                     self.report_info(depth, (pv_index + 1) as u32, score, &pv);
                 }
+            } else {
+                let (mut alpha, mut beta) = if depth >= 4 {
+                    (best_score - 50, best_score + 50)
+                } else {
+                    (-INFINITY, INFINITY)
+                };
+
+                let mut score = best_score;
+                loop {
+                    if self.should_stop() {
+                        break;
+                    }
+                    let s = self.negamax(pos, depth, alpha, beta, 0, true);
+                    if self.should_stop() {
+                        break;
+                    }
+                    if s <= alpha {
+                        alpha = -INFINITY;
+                    } else if s >= beta {
+                        beta = INFINITY;
+                    } else {
+                        score = s;
+                        break;
+                    }
+                }
+
+                if self.should_stop() {
+                    break;
+                }
+
+                best_score = score;
+                let hash = get_hash(pos);
+                if let Some(entry) = self.tt.probe(hash).filter(|e| e.best_move.is_some()) {
+                    best_move = entry.best_move;
+                }
+
+                let pv = self.get_pv_from_tt(pos, depth as usize + 1);
+                self.report_info(depth, 1, best_score, &pv);
             }
 
             if best_score.abs() >= MATE_SCORE - depth {

@@ -8,20 +8,20 @@ pub const TEMPO_CP: i32 = 18;
 /// Convert a White-POV centipawn score to side-to-move perspective.
 #[inline]
 pub fn stm_from_white_pov(white_pov: i32, stm: Color) -> i32 {
-    if stm == Color::White {
-        white_pov
-    } else {
-        -white_pov
+    match stm {
+        Color::White => white_pov,
+        Color::Black => -white_pov,
     }
 }
 
 /// Last-step leaf processing shared by material, NNUE, and future evaluators.
 #[inline]
-pub fn finalize_leaf(raw_stm_centipawns: i32) -> i32 {
+pub const fn finalize_leaf(raw_stm_centipawns: i32) -> i32 {
     raw_stm_centipawns + TEMPO_CP
 }
 
 /// Dead draw by material (K vs K, K+B vs K+B same square color, etc.).
+#[must_use]
 pub fn is_insufficient_material(pos: &Chess) -> bool {
     let dominated = pos.board().occupied();
     let dominated_count = dominated.count();

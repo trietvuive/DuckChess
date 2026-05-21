@@ -14,7 +14,7 @@ use super::position::{apply_uci_position, apply_uci_position_from_vampirc, parse
 
 fn log(msg: &str) {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "debug {}", msg);
+    let _ = writeln!(std::io::stderr(), "debug {msg}");
     let _ = std::io::stderr().flush();
 }
 
@@ -24,19 +24,22 @@ pub struct UCI {
 }
 
 impl UCI {
+    #[must_use]
     pub fn new() -> Self {
-        UCI {
+        Self {
             board: Chess::default(),
             searcher: Searcher::new(),
         }
     }
 
-    /// Current MultiPV setting (UCI option; stored on [`Searcher`]).
-    pub fn multi_pv(&self) -> u32 {
+    /// Current `MultiPV` setting (UCI option; stored on [`Searcher`]).
+    #[must_use]
+    pub const fn multi_pv(&self) -> u32 {
         self.searcher.multi_pv()
     }
 
     /// Active static evaluation mode (UCI option `Eval`).
+    #[must_use]
     pub fn eval_kind(&self) -> EvalKind {
         self.searcher.eval_kind()
     }
@@ -80,7 +83,7 @@ impl UCI {
         rx: &mpsc::Receiver<String>,
         stdout: &mut io::Stdout,
     ) -> bool {
-        log(&format!("recv: {}", line));
+        log(&format!("recv: {line}"));
         let msg = parser::parse_one(line);
         match msg {
             UciMessage::Uci => self.cmd_uci(stdout),
@@ -208,7 +211,7 @@ impl UCI {
         self.apply_setoption(&name, Some(&value));
     }
 
-    /// Apply setoption by name and value (used by vampirc path and cmd_setoption).
+    /// Apply setoption by name and value (used by vampirc path and `cmd_setoption`).
     fn apply_setoption(&mut self, name: &str, value: Option<&str>) {
         let opt = name.to_lowercase().replace([' ', '_'], "");
         let value = value.unwrap_or("").trim();
@@ -277,11 +280,12 @@ impl UCI {
         self.apply_position(startpos, fen_str.as_deref(), &move_strs);
     }
 
-    /// Apply position from parsed UCI (used by vampirc path and cmd_position).
+    /// Apply position from parsed UCI (used by vampirc path and `cmd_position`).
     fn apply_position(&mut self, startpos: bool, fen: Option<&str>, move_strs: &[&str]) {
-        apply_uci_position(&mut self.board, startpos, fen, move_strs);
+        apply_uci_position(&mut self.board, startpos, fen, move_strs.iter().copied());
     }
 
+    #[must_use]
     pub fn parse_move(&self, move_str: &str) -> Option<shakmaty::Move> {
         parse_uci_move(&self.board, move_str)
     }
@@ -317,7 +321,7 @@ impl UCI {
                     Ok(line) => {
                         let cmd = line.trim();
                         if cmd == "stop" || cmd == "quit" {
-                            log(&format!("recv: {} (during search)", cmd));
+                            log(&format!("recv: {cmd} (during search)"));
                             stop.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -332,8 +336,8 @@ impl UCI {
 
         if let Some(mv) = result {
             let uci_mv = mv.to_uci(CastlingMode::Standard);
-            log(&format!("bestmove {}", uci_mv));
-            writeln!(stdout, "bestmove {}", uci_mv).unwrap();
+            log(&format!("bestmove {uci_mv}"));
+            writeln!(stdout, "bestmove {uci_mv}").unwrap();
         } else {
             log("bestmove 0000");
             writeln!(stdout, "bestmove 0000").unwrap();

@@ -48,32 +48,25 @@ impl PgnReader {
         let castling = CastlingMode::Standard;
 
         for token in tokens {
-            if token == "1-0" || token == "0-1" || token == "1/2-1/2" || token == "*" {
+            if matches!(token, "1-0" | "0-1" | "1/2-1/2" | "*") {
                 break;
             }
-            if token
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
-            {
+            if token.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 continue;
             }
-            let san: SanPlus = match token.parse() {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Ok(san) = token.parse::<SanPlus>() else {
+                continue;
             };
-            let mv = match san.san.to_move(&pos) {
-                Ok(m) => m,
-                Err(_) => break,
+            let Ok(mv) = san.san.to_move(&pos) else {
+                break;
             };
             let uci = mv.to_uci(castling).to_string();
             let key = position_hash(&pos);
             entries.entry(key).or_default().push(uci);
-            pos = match pos.play(&mv) {
-                Ok(p) => p,
-                Err(_) => break,
+            let Ok(next) = pos.play(&mv) else {
+                break;
             };
+            pos = next;
         }
     }
 }
