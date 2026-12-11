@@ -493,3 +493,158 @@ fn accumulator_stack_kiwipete_three_ply_dfs_matches_full_eval() {
     assert!(saw_promo, "expected promotions in Perft position 5");
     assert_eq!(stack.evaluate(&promo_root), ev.evaluate(&promo_root));
 }
+
+#[test]
+fn endgame_draw_scaling_and_winning_endgames() {
+    let ev = nnue_eval();
+
+    // 1. mtsp9liZ wrong-color bishop + h-pawn vs lone K (White and Black to move, plus a-file & Black side).
+    let wrong_bishop_fens = [
+        "7k/8/5K2/5B2/7P/8/8/8 w - - 0 1",
+        "7k/7P/5K2/5B2/8/8/8/8 b - - 0 1",
+        "8/6k1/4K3/5B2/7P/8/8/8 w - - 0 1",
+        "k7/8/1K6/P7/8/8/8/2B5 w - - 0 1",
+        "k7/P1K5/8/8/8/2B5/8/8 w - - 0 1",
+        "8/8/8/7p/5b2/5k2/8/7K b - - 0 1",
+    ];
+    for fen in wrong_bishop_fens {
+        let pos = chess(fen);
+        let score = ev.evaluate(&pos);
+        let mut stack = nnue::AccumulatorStack::new(&pos);
+        assert_eq!(stack.evaluate(&pos), score, "stack mismatch on {fen}");
+        assert!(
+            score.abs() < 30,
+            "wrong-bishop rook-pawn draw should evaluate near 0 (<30 cp), got {score} on {fen}",
+        );
+    }
+
+    // Right-color bishop + h-pawn (dark-squared bishop controls h8) remains winning.
+    let right_bishop = chess("7k/8/5K2/4B3/7P/8/8/8 w - - 0 1");
+    let right_score = ev.evaluate(&right_bishop);
+    assert!(
+        right_score > 150,
+        "right-color bishop + rook pawn should remain winning, got {right_score}",
+    );
+
+    // 2. KNNvK evaluates near 0 (< 35 cp), while KBNvK, KBBvK, and KRvK stay clearly winning (> 300 cp).
+    let knnvsk = chess("4k3/8/4K3/8/3NN3/8/8/8 w - - 0 1");
+    let knnvsk_score = ev.evaluate(&knnvsk);
+    assert_eq!(
+        nnue::AccumulatorStack::new(&knnvsk).evaluate(&knnvsk),
+        knnvsk_score
+    );
+    assert!(
+        knnvsk_score.abs() < 35,
+        "KNNvK should evaluate near 0 (<35 cp), got {knnvsk_score}",
+    );
+
+    for (name, fen) in [
+        ("KBNvK", "4k3/8/4K3/8/3BN3/8/8/8 w - - 0 1"),
+        ("KBBvK", "4k3/8/4K3/8/3BB3/8/8/8 w - - 0 1"),
+        ("KRvK", "4k3/8/4K3/8/3R4/8/8/8 w - - 0 1"),
+    ] {
+        let pos = chess(fen);
+        let score = ev.evaluate(&pos);
+        assert_eq!(nnue::AccumulatorStack::new(&pos).evaluate(&pos), score);
+        assert!(
+            score > 300,
+            "{name} should remain clearly winning (>300 cp), got {score}",
+        );
+    }
+
+    // 3. Pawnless minor-piece draws (strong <= 2 minors vs weak >= 1 minor) are heavily dampened.
+    let kbnvkb = chess("4k3/5b2/4K3/8/3BN3/8/8/8 w - - 0 1");
+    let kbnvkb_score = ev.evaluate(&kbnvkb);
+    assert_eq!(
+        nnue::AccumulatorStack::new(&kbnvkb).evaluate(&kbnvkb),
+        kbnvkb_score
+    );
+    assert!(
+        kbnvkb_score.abs() < 60,
+        "KBNvKB should be heavily dampened, got {kbnvkb_score}",
+    );
+
+    // 4. Pawnless KRvKB and KRBvKR are scaled down by 1/6.
+    for (name, fen) in [
+        ("KRvKB", "8/8/8/3kb3/8/3K4/3R4/8 w - - 0 1"),
+        ("KRBvKR", "3rk3/8/8/8/3B4/3K4/3R4/8 w - - 0 1"),
+    ] {
+        let pos = chess(fen);
+        let raw = nnue::evaluate(&pos);
+        let scaled = ev.evaluate(&pos);
+        assert_eq!(nnue::AccumulatorStack::new(&pos).evaluate(&pos), scaled);
+        assert_eq!(
+            scaled,
+            raw / 6,
+            "{name} should scale by 1/6 (raw={raw}, scaled={scaled})",
+        );
+    }
+
+    // 5. Opposite-colored bishops with pawns scale by 5/8, whereas same-colored bishops do not.
+    let ocb = chess("4k3/4b3/8/4P3/3P4/3B4/4K3/8 w - - 0 1");
+    let ocb_raw = nnue::evaluate(&ocb);
+    let ocb_scaled = ev.evaluate(&ocb);
+    assert_eq!(nnue::AccumulatorStack::new(&ocb).evaluate(&ocb), ocb_scaled);
+    assert_eq!(ocb_scaled, (ocb_raw * 5) / 8);
+
+    let scb = chess("4k3/3b4/8/4P3/3P4/3B4/4K3/8 w - - 0 1");
+    assert_eq!(ev.evaluate(&scb), nnue::evaluate(&scb));
+}
+
+#[test]
+fn rule50_dampening_scales_monotonically_and_matches_accumulator_stack() {
+    let ev = nnue_eval();
+    let base_fen = "4k3/8/4K3/8/3R4/8/8/8 w - -";
+
+    let halfmoves = [0u32, 20, 40, 50, 75, 90, 100];
+    let mut scores = Vec::with_capacity(halfmoves.len());
+    for hm in halfmoves {
+        let pos = chess(&format!("{base_fen} {hm} 40"));
+        let full = ev.evaluate(&pos);
+        let mut stack = nnue::AccumulatorStack::new(&pos);
+        assert_eq!(
+            stack.evaluate(&pos),
+            full,
+            "AccumulatorStack mismatch at halfmoves={hm}",
+        );
+        scores.push(full);
+    }
+
+    assert!(
+        scores[0] > 300,
+        "KRvK at hm=0 should be winning: {}",
+        scores[0]
+    );
+    for pair in scores.windows(2) {
+        assert!(
+            pair[1] <= pair[0],
+            "rule50 dampening must be monotonically non-increasing: {scores:?}",
+        );
+    }
+    assert!(scores[3] < scores[0], "hm=50 should be strictly below hm=0");
+    assert!(
+        scores[5] < scores[3],
+        "hm=90 should be strictly below hm=50"
+    );
+    assert_eq!(*scores.last().unwrap(), 0, "hm=100 must evaluate to 0");
+
+    // Verify continuity at hm=40 (80% of hm=0) and symmetry when Black is winning (negative score).
+    assert_eq!(scores[2], (scores[0] * 160) / 200);
+    let black_win_0 = chess("4k3/8/4K3/8/3r4/8/8/8 w - - 0 40");
+    let black_win_50 = chess("4k3/8/4K3/8/3r4/8/8/8 w - - 50 40");
+    let black_win_100 = chess("4k3/8/4K3/8/3r4/8/8/8 w - - 100 40");
+    let s0 = ev.evaluate(&black_win_0);
+    let s50 = ev.evaluate(&black_win_50);
+    let s100 = ev.evaluate(&black_win_100);
+    assert!(s0 < -300);
+    assert!(s50 > s0 && s50 < 0);
+    assert_eq!(s100, 0);
+    assert_eq!(
+        nnue::AccumulatorStack::new(&black_win_50).evaluate(&black_win_50),
+        s50
+    );
+    assert_eq!(
+        nnue::AccumulatorStack::new(&black_win_100).evaluate(&black_win_100),
+        s100
+    );
+}

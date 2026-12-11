@@ -22,7 +22,7 @@ use std::sync::LazyLock;
 
 use shakmaty::{CastlingSide, Chess, Color, Move, Position, Role, Square};
 
-use super::MAX_EVAL;
+use super::{adjust_endgame_and_rule50, is_insufficient_material};
 
 /// Number of `Chess768` input features (`64 squares x 6 piece types x 2 colors`).
 pub const INPUT_SIZE: usize = 768;
@@ -454,23 +454,24 @@ impl AccumulatorStack {
     /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
     ///
     /// Short-circuits insufficient-material draws to `0`, materializes only dirty
-    /// ancestor plies up to the current ply, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
+    /// ancestor plies up to the current ply, applies endgame draw scaling and
+    /// 50-move dampening, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
     #[must_use]
     #[inline]
     pub fn evaluate(&mut self, pos: &Chess) -> i32 {
-        if pos.is_insufficient_material() {
+        if is_insufficient_material(pos) {
             return 0;
         }
-        if self.ply >= STACK_CAPACITY {
-            return evaluate(pos).clamp(-MAX_EVAL, MAX_EVAL);
-        }
-        if self.plies[self.ply].dirty {
-            self.materialize();
-        }
-        let acc_idx = usize::from(self.plies[self.ply].acc_idx);
-        self.accs[acc_idx]
-            .evaluate(pos.turn())
-            .clamp(-MAX_EVAL, MAX_EVAL)
+        let raw = if self.ply >= STACK_CAPACITY {
+            evaluate(pos)
+        } else {
+            if self.plies[self.ply].dirty {
+                self.materialize();
+            }
+            let acc_idx = usize::from(self.plies[self.ply].acc_idx);
+            self.accs[acc_idx].evaluate(pos.turn())
+        };
+        adjust_endgame_and_rule50(pos, raw)
     }
 
     fn materialize(&mut self) {

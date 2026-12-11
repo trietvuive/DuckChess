@@ -6,7 +6,7 @@ pub mod nnue;
 use std::fmt;
 use std::str::FromStr;
 
-use shakmaty::{Chess, Position, Role};
+use shakmaty::{Bitboard, Chess, Color, File, Position, Rank, Role, Square};
 
 /// Upper bound on static evaluation magnitude (centipawns), well below mate scores.
 pub const MAX_EVAL: i32 = 20_000;
@@ -122,8 +122,8 @@ impl Evaluator {
 
     /// Static evaluation in centipawns from the side-to-move perspective.
     ///
-    /// Returns `0` for insufficient-material draws and clamps scores to
-    /// `[-MAX_EVAL, MAX_EVAL]`.
+    /// Returns `0` for insufficient-material draws, applies theoretical endgame
+    /// draw scaling and 50-move dampening, and clamps scores to `[-MAX_EVAL, MAX_EVAL]`.
     #[must_use]
     pub fn evaluate(&self, pos: &Chess) -> i32 {
         if is_insufficient_material(pos) {
@@ -133,7 +133,7 @@ impl Evaluator {
             EvalKind::Nnue => nnue::evaluate(pos),
             EvalKind::Material => material::evaluate(pos),
         };
-        raw.clamp(-MAX_EVAL, MAX_EVAL)
+        adjust_endgame_and_rule50(pos, raw)
     }
 }
 
@@ -153,4 +153,139 @@ pub fn evaluate(pos: &Chess) -> i32 {
 #[must_use]
 pub fn is_insufficient_material(pos: &Chess) -> bool {
     pos.is_insufficient_material()
+}
+
+/// Apply theoretical endgame draw scaling and 50-move (`halfmoves`) dampening,
+/// then clamp to `[-MAX_EVAL, MAX_EVAL]`.
+///
+/// Shared by [`Evaluator::evaluate`] and [`nnue::AccumulatorStack::evaluate`] so
+/// incremental NNUE evaluation remains bit-for-bit identical to full evaluation.
+#[must_use]
+pub(crate) fn adjust_endgame_and_rule50(pos: &Chess, raw_score: i32) -> i32 {
+    let mut score = raw_score.clamp(-MAX_EVAL, MAX_EVAL);
+    if score == 0 {
+        return 0;
+    }
+
+    let board = pos.board();
+    let strong = if score > 0 { pos.turn() } else { !pos.turn() };
+    let strong_bb = board.by_color(strong);
+
+    // All theoretical draw rules require the stronger side to have no queens.
+    if (board.queens() & strong_bb).is_empty() {
+        let weak = !strong;
+        let weak_bb = board.by_color(weak);
+
+        let s_pawns_bb = board.pawns() & strong_bb;
+        let s_pawns = s_pawns_bb.count();
+        let s_knights = (board.knights() & strong_bb).count();
+        let s_bishops_bb = board.bishops() & strong_bb;
+        let s_bishops = s_bishops_bb.count();
+        let s_rooks = (board.rooks() & strong_bb).count();
+        let s_minors = s_knights + s_bishops;
+
+        let w_pawns = (board.pawns() & weak_bb).count();
+        let w_knights = (board.knights() & weak_bb).count();
+        let w_bishops = (board.bishops() & weak_bb).count();
+        let w_rooks = (board.rooks() & weak_bb).count();
+        let w_queens = (board.queens() & weak_bb).count();
+        let w_minors = w_knights + w_bishops;
+
+        // 1. KNN vs K: two knights cannot force checkmate against a lone king.
+        if s_pawns == 0 && s_knights == 2 && s_bishops == 0 && s_rooks == 0 && weak_bb.count() == 1
+        {
+            score /= 32;
+        }
+        // 2. Wrong-color bishop + rook pawn(s) vs lone K (and K + rook pawn(s) vs lone K
+        //    with defending king on/adjacent to the promotion corner).
+        else if s_knights == 0
+            && s_rooks == 0
+            && s_pawns >= 1
+            && weak_bb.count() == 1
+            && let Some(weak_king) = board.king_of(weak)
+        {
+            let all_a = (s_pawns_bb & !Bitboard::from_file(File::A)).is_empty();
+            let all_h = (s_pawns_bb & !Bitboard::from_file(File::H)).is_empty();
+            if all_a || all_h {
+                let corner = match (strong, all_a) {
+                    (Color::White, true) => Square::A8,
+                    (Color::White, false) => Square::H8,
+                    (Color::Black, true) => Square::A1,
+                    (Color::Black, false) => Square::H1,
+                };
+                let king_dist = weak_king.distance(corner);
+
+                if s_bishops == 0 {
+                    if king_dist <= 1 {
+                        score /= 32;
+                    }
+                } else {
+                    let single_color_bishops = (s_bishops_bb & Bitboard::LIGHT_SQUARES).is_empty()
+                        || (s_bishops_bb & Bitboard::DARK_SQUARES).is_empty();
+                    let bishop_is_light = (s_bishops_bb & Bitboard::DARK_SQUARES).is_empty();
+                    let corner_is_light = Bitboard::LIGHT_SQUARES.contains(corner);
+
+                    if single_color_bishops && bishop_is_light != corner_is_light {
+                        let min_pawn_dist = s_pawns_bb
+                            .into_iter()
+                            .map(|sq| {
+                                let d = sq.distance(corner);
+                                let on_start = (strong == Color::White
+                                    && sq.rank() == Rank::Second)
+                                    || (strong == Color::Black && sq.rank() == Rank::Seventh);
+                                d.saturating_sub(u32::from(on_start))
+                            })
+                            .min()
+                            .unwrap_or(0);
+                        if king_dist <= 1 || king_dist <= min_pawn_dist {
+                            score /= 32;
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Pawnless minor-piece draws: strong has 0P, 0Q, 0R, <= 2 minors and weak has >= 1 minor
+        //    (KBNvK and KBBvK are intentionally unscaled and remain winning).
+        else if s_pawns == 0 && s_rooks == 0 && s_minors <= 2 && w_minors >= 1 {
+            score /= 16;
+        }
+        // 4. Pawnless rook vs minor / rook+minor vs rook: KRvKB, KRvKN, KRBvKR, KRNvKR.
+        else if s_pawns == 0
+            && w_pawns == 0
+            && w_queens == 0
+            && ((s_rooks == 1 && s_minors == 0 && w_rooks == 0 && w_minors == 1)
+                || (s_rooks == 1 && s_minors == 1 && w_rooks == 1 && w_minors == 0))
+        {
+            score /= 6;
+        }
+        // 5. Opposite-colored bishops with pawns: no Q/R/N, 1 bishop each on opposite colors,
+        //    pawn count diff <= 2.
+        else if w_queens == 0
+            && s_rooks == 0
+            && w_rooks == 0
+            && s_knights == 0
+            && w_knights == 0
+            && s_bishops == 1
+            && w_bishops == 1
+            && (board.bishops() & Bitboard::LIGHT_SQUARES).count() == 1
+            && s_pawns.abs_diff(w_pawns) <= 2
+        {
+            score = ((i64::from(score) * 5) / 8) as i32;
+        }
+    }
+
+    // 50-move (`halfmoves`) dampening:
+    // - hm in 0..=40: smooth decay from 100% down to 80% (`score * (200 - hm) / 200`)
+    // - hm in 41..=100: linear ramp from 80% down to 0% (`score * (100 - hm) * 4 / 300`)
+    let hm = pos.halfmoves().min(100) as i32;
+    if hm > 0 {
+        let s = i64::from(score);
+        score = if hm <= 40 {
+            ((s * i64::from(200 - hm)) / 200) as i32
+        } else {
+            ((s * i64::from(100 - hm) * 4) / 300) as i32
+        };
+    }
+
+    score.clamp(-MAX_EVAL, MAX_EVAL)
 }

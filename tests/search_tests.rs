@@ -904,3 +904,137 @@ fn search_respects_wtime_and_movetime_wall_clock() {
         "wtime=1000ms (hard_limit<=180ms) overshot excessively: {elapsed:?}"
     );
 }
+
+#[test]
+fn search_detects_stalemate_in_1_at_depth_1_and_avoids_blundering() {
+    // 1. Queen stalemate-in-1: g2g6 stalemates Black immediately; depth 1 must score g2g6 as 0
+    //    and avoid playing it when winning moves (like g2g7#) exist.
+    let queen_pos = from_fen("7k/8/5K2/8/8/8/6Q1/8 w - - 0 1");
+    let g2g6 = uci_move(&queen_pos, "g2g6");
+
+    let mut s = Searcher::with_hash_mb(1);
+    let forced_stale = s.search_simple(
+        &queen_pos,
+        &SearchLimits {
+            depth: Some(1),
+            searchmoves: vec![g2g6.clone()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        forced_stale.score, 0,
+        "depth-1 search of stalemate-in-1 g2g6 must return 0, got {}",
+        forced_stale.score,
+    );
+
+    s.clear();
+    let best_d1 = s.search_simple(
+        &queen_pos,
+        &SearchLimits {
+            depth: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        best_d1.best_move,
+        Some(g2g6),
+        "depth-1 search must not blunder into stalemate g2g6",
+    );
+
+    // 2. mtsp9liZ wrong-bishop stalemate-in-1: h6h7 stalemates Black immediately; depth 1 must score 0.
+    let bishop_pos = from_fen("7k/8/5K1P/5B2/8/8/8/8 w - - 0 1");
+    let h6h7 = uci_move(&bishop_pos, "h6h7");
+
+    s.clear();
+    let bishop_stale = s.search_simple(
+        &bishop_pos,
+        &SearchLimits {
+            depth: Some(1),
+            searchmoves: vec![h6h7],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        bishop_stale.score, 0,
+        "depth-1 search of stalemate-in-1 h6h7 must return 0, got {}",
+        bishop_stale.score,
+    );
+}
+
+#[test]
+fn search_evaluates_mtsp9liz_wrong_bishop_and_knnvsk_near_zero_at_depth_8() {
+    let mut s = Searcher::with_hash_mb(4);
+
+    // mtsp9liZ wrong-color light-squared bishop + h-pawn vs lone King.
+    for fen in [
+        "7k/8/5K2/5B2/7P/8/8/8 w - - 0 1",
+        "7k/7P/5K2/5B2/8/8/8/8 b - - 0 1",
+    ] {
+        let pos = from_fen(fen);
+        s.clear();
+        let res = s.search_simple(
+            &pos,
+            &SearchLimits {
+                depth: Some(8),
+                ..Default::default()
+            },
+        );
+        assert!(
+            res.score.abs() < 30,
+            "depth-8 search on mtsp9liZ draw ({fen}) must stay near 0 (<30 cp), got {}",
+            res.score,
+        );
+    }
+
+    // KNNvK at depth 8 stays near 0.
+    let knnvsk = from_fen("4k3/8/4K3/8/3NN3/8/8/8 w - - 0 1");
+    s.clear();
+    let knnvsk_res = s.search_simple(
+        &knnvsk,
+        &SearchLimits {
+            depth: Some(8),
+            ..Default::default()
+        },
+    );
+    assert!(
+        knnvsk_res.score.abs() < 35,
+        "depth-8 search on KNNvK must stay near 0 (<35 cp), got {}",
+        knnvsk_res.score,
+    );
+}
+
+#[test]
+fn search_tt_guard_respects_high_halfmove_clock() {
+    // Populate TT at halfmoves=0 with a high winning score for KRvK, then search the
+    // exact same board at halfmoves=98: stale low-halfmove TT entries must not mask the
+    // impending 50-move draw.
+    let mut s = Searcher::with_hash_mb(4);
+    let low_hm = from_fen("4k3/8/4K3/8/3R4/8/8/8 w - - 0 40");
+    let low_res = s.search_simple(
+        &low_hm,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    assert!(
+        low_res.score > 300,
+        "KRvK at halfmoves=0 should be clearly winning, got {}",
+        low_res.score,
+    );
+
+    let high_hm = from_fen("4k3/8/4K3/8/3R4/8/8/8 w - - 98 89");
+    let high_res = s.search_simple(
+        &high_hm,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    assert!(
+        high_res.score.abs() < 80,
+        "KRvK at halfmoves=98 must not reuse stale low-halfmove TT score (got {} vs low_hm {})",
+        high_res.score,
+        low_res.score,
+    );
+}

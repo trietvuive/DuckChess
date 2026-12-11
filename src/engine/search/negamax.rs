@@ -324,7 +324,9 @@ impl SearchWorker {
         let in_check = pos.is_check();
         let root_static_eval = if in_check {
             EVAL_NONE
-        } else if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
+        } else if pos.halfmoves() < 80
+            && let Some(cached) = tt_entry.and_then(|e| e.static_eval)
+        {
             i32::from(cached)
         } else {
             self.evaluate_current(pos)
@@ -624,8 +626,10 @@ impl SearchWorker {
                 .quiescence_inner(pos, alpha, beta, ply, is_pv, hash, in_check, tt_entry, None);
         }
 
+        let allow_tt_eval = pos.halfmoves() < 80;
         if !is_pv
             && ply > 0
+            && allow_tt_eval
             && let Some(entry) = tt_entry
             && i32::from(entry.depth) >= depth
         {
@@ -643,7 +647,7 @@ impl SearchWorker {
             self.eval_stack[ply] = EVAL_NONE;
             (EVAL_NONE, EVAL_NONE, false)
         } else {
-            let raw = if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
+            let raw = if allow_tt_eval && let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
                 i32::from(cached)
             } else {
                 self.evaluate_current(pos)
@@ -651,7 +655,7 @@ impl SearchWorker {
             self.eval_stack[ply] = raw;
 
             let mut adjusted = raw;
-            if let Some(entry) = tt_entry {
+            if allow_tt_eval && let Some(entry) = tt_entry {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
                     let refine = match entry.flag {
@@ -676,9 +680,16 @@ impl SearchWorker {
             (raw, adjusted, imp)
         };
 
+        // Guard shallow static pruning in low-piece endgames so stalemate nodes are never
+        // pruned before legal move generation detects `legals.is_empty()`.
+        let stalemate_risk = !in_check
+            && (pos.board().by_color(pos.turn()).count() <= 3
+                || pos.board().occupied().count() <= 6);
+
         // Reverse Futility Pruning (RFP): static eval far above beta at shallow non-PV nodes.
         if !is_pv
             && !in_check
+            && !stalemate_risk
             && depth <= 7
             && beta.abs() < MATE_THRESHOLD
             && eval.abs() < MATE_THRESHOLD
@@ -690,7 +701,7 @@ impl SearchWorker {
         }
 
         // Razoring: static eval far below alpha at depth <= 2 -> verify with qsearch.
-        if !is_pv && !in_check && depth <= 2 && alpha.abs() < MATE_THRESHOLD {
+        if !is_pv && !in_check && !stalemate_risk && depth <= 2 && alpha.abs() < MATE_THRESHOLD {
             let razor_margin = (150 + 175 * depth) * self.margin_scale;
             if eval + razor_margin <= alpha {
                 let qscore = self.quiescence_inner(
@@ -1126,7 +1137,9 @@ impl SearchWorker {
         known_eval: Option<i32>,
     ) -> i32 {
         let tt_move = tt_entry.map_or(PackedMove::NONE, |e| e.best_move);
+        let allow_tt_eval = pos.halfmoves() < 80;
         if !is_pv
+            && allow_tt_eval
             && let Some(entry) = tt_entry
             && entry.depth >= 0
         {
@@ -1142,10 +1155,27 @@ impl SearchWorker {
         let alpha0 = alpha;
         let mut stand_pat = EVAL_NONE;
         let mut best_score = -INFINITY;
+        let mut precomputed_legals = None;
 
         if !in_check {
+            // Detect horizon stalemates in low-piece endgames before standing pat
+            // so bogus static evals are never returned or stored in TT.
+            if pos.board().by_color(pos.turn()).count() <= 4 || pos.board().occupied().count() <= 8
+            {
+                let legals = pos.legal_moves();
+                if legals.is_empty() {
+                    return DRAW_SCORE;
+                }
+                precomputed_legals = Some(legals);
+            }
+
             stand_pat = known_eval
-                .or_else(|| tt_entry.and_then(|e| e.static_eval).map(i32::from))
+                .or_else(|| {
+                    allow_tt_eval
+                        .then(|| tt_entry.and_then(|e| e.static_eval))
+                        .flatten()
+                        .map(i32::from)
+                })
                 .unwrap_or_else(|| self.evaluate_current(pos));
             if stand_pat >= beta {
                 return stand_pat;
@@ -1158,7 +1188,9 @@ impl SearchWorker {
 
         // Fast tactical generation: when not in check and no pawns are on the pre-promotion
         // rank, `capture_moves()` yields the exact set of tactical moves without generating quiets.
-        let legals = if in_check || has_promoting_pawn(pos) {
+        let legals = if let Some(legals) = precomputed_legals {
+            legals
+        } else if in_check || has_promoting_pawn(pos) {
             pos.legal_moves()
         } else {
             pos.capture_moves()
