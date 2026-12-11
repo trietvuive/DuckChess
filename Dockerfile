@@ -4,6 +4,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY src/ src/
 
+ENV RUSTFLAGS="-C target-cpu=x86-64-v3"
 RUN cargo build --release --bin duck_chess
 
 # -------------------------------------------------------------------

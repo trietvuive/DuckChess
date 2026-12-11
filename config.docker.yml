@@ -44,10 +44,10 @@ engine:
   silence_stderr: false
 
   uci_options:
-    Threads: 1
+    Threads: 2
     Hash: 128
     Eval: NNUE
-    Randomness: 50
+    Randomness: 0
 
 abort_time: 30
 fake_think_time: false
