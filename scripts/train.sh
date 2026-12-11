@@ -1,90 +1,216 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Autotrain: train NNUE -> install net.bin -> rebuild engine
+# Autotrain: download full-distribution Stockfish binpack -> train NNUE -> install net.bin -> rebuild engine
 #
 # Usage:
-#   ./scripts/train.sh                             # train with defaults
-#   ./scripts/train.sh --superbatches 800          # override any train_nnue flag
-#   ./scripts/train.sh --data path/to/file.binpack # train on custom data (skips download)
-#   ./scripts/train.sh --plot checkpoints/.../log.txt
+#   ./scripts/train.sh --backend cuda                           # train with CUDA + defaults
+#   ./scripts/train.sh --backend rocm --superbatches 400        # train with AMD ROCm
+#   ./scripts/train.sh --backend metal                          # train on Apple Silicon
+#   ./scripts/train.sh --backend cuda --data path/to/file.binpack
+#   ./scripts/train.sh --plot checkpoints/duckchess_nnue-400/log.txt
 #
 # Environment variables (optional):
+#   BACKEND - GPU backend: cuda, rocm, or metal (auto-detected if omitted)
 #   CARGO   - path to cargo binary (default: cargo)
-#   THREADS - CPU threads for training (default: all cores)
+#   THREADS - dataloader threads when --threads is not passed (default: CPU count)
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
+BACKEND="${BACKEND:-}"
 CARGO="${CARGO:-cargo}"
 THREADS="${THREADS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 DATA_DIR="$REPO_DIR/data"
+OUTPUT_DIR="checkpoints"
 NET_DST="$REPO_DIR/src/engine/eval/nnue/net.bin"
 
-HF_BASE="https://huggingface.co/datasets/official-stockfish/master-smallnet-binpacks/resolve/main"
+# Full-distribution Stockfish test80-2024 binpack (includes balanced & quiet positions).
+HF_BASE="https://huggingface.co/datasets/linrock/test80-2024/resolve/main"
+DEFAULT_BINPACK="test80-2024-01-jan-2tb7p.min-v2.v6.binpack"
 
 usage() {
     cat <<'EOF'
-Usage: ./scripts/train.sh [train_nnue options...]
+Usage: ./scripts/train.sh [--backend cuda|rocm|metal] [train_nnue options...]
 
-Trains the DuckChess NNUE using bullet_lib, installs the latest checkpoint's
-quantised.bin into src/engine/eval/nnue/net.bin, and rebuilds duck_chess.
+Downloads a full-distribution Stockfish binpack (linrock/test80-2024) unless
+--data is provided, trains the DuckChess NNUE using bullet_lib on GPU, installs
+the latest checkpoint's quantised.bin into src/engine/eval/nnue/net.bin, and
+rebuilds duck_chess.
+
+Options:
+  --backend <name>  GPU backend: cuda, rocm, or metal (auto-detected if omitted)
+  --plot <log.txt>  Plot loss curve from a training log (no GPU SDK required)
+  -h, --help        Show this help (use `cargo run --bin train_nnue --features train -- --help`
+                    for all train_nnue flags)
 
 Examples:
-  ./scripts/train.sh
-  ./scripts/train.sh --superbatches 800 --threads 8
-  ./scripts/train.sh --data /path/to/custom.binpack
+  ./scripts/train.sh --backend cuda
+  ./scripts/train.sh --backend rocm --superbatches 400 --threads 8
+  ./scripts/train.sh --backend metal --data /path/to/custom.binpack
   ./scripts/train.sh --plot checkpoints/duckchess_nnue-400/log.txt
 
 Environment variables:
-  CARGO    Cargo binary path (default: cargo)
-  THREADS  Default training threads when --threads is not passed (default: CPU count)
+  BACKEND   GPU backend (cuda, rocm, metal)
+  CARGO     Cargo binary path (default: cargo)
+  THREADS   Default dataloader threads when --threads is not passed (default: CPU count)
+  CUDA_PATH Required for --backend cuda (e.g. /usr/local/cuda)
+  HIP_PATH  Required for --backend rocm (e.g. /opt/rocm)
 EOF
 }
 
-download() {
-    local name="$1"
+detect_backend() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "metal"
+    elif [[ -n "${CUDA_PATH:-}" ]] || command -v nvidia-smi >/dev/null 2>&1; then
+        echo "cuda"
+    elif [[ -n "${HIP_PATH:-}" ]] || [[ -d /opt/rocm ]] || command -v rocminfo >/dev/null 2>&1; then
+        echo "rocm"
+    else
+        echo ""
+    fi
+}
+
+download_zst() {
+    local binpack_name="$1"
     local url="$2"
-    local dest="$DATA_DIR/$name"
-    local part="$dest.part"
+    local dest="$DATA_DIR/$binpack_name"
+    local zst_file="$dest.zst"
+    local part="$zst_file.part"
+
     if [[ -f "$dest" ]]; then
         return
     fi
-    echo "Downloading $name ..."
-    trap 'rm -f "$part"' ERR INT TERM
+
+    if ! command -v zstd >/dev/null 2>&1; then
+        echo "Error: 'zstd' is required to decompress $binpack_name.zst." >&2
+        echo "Install zstd (e.g. 'sudo apt install zstd' or 'brew install zstd') and retry," >&2
+        echo "or pass --data <path/to/uncompressed.binpack>." >&2
+        exit 1
+    fi
+
+    echo "Downloading ${binpack_name}.zst ..."
+    trap 'rm -f "$part" "$zst_file"' ERR INT TERM
     curl -fSL --progress-bar "$url" -o "$part"
-    mv "$part" "$dest"
+    mv "$part" "$zst_file"
+    echo "Decompressing ${binpack_name}.zst ..."
+    zstd -d --rm "$zst_file" -o "$dest"
     trap - ERR INT TERM
-    echo "Downloaded $name ($(du -h "$dest" | cut -f1))"
+    echo "Ready: $binpack_name ($(du -h "$dest" | cut -f1))"
 }
 
 ensure_data() {
     mkdir -p "$DATA_DIR"
-    download "test77-jan2022.binpack" \
-        "$HF_BASE/test77-jan2022-2tb7p.high-simple-eval-1k.min-v2.binpack"
-    download "test79-may2022.binpack" \
-        "$HF_BASE/test79-may2022-16tb7p-filter-v6-dd.min-mar2023.unmin.high-simple-eval-1k.min-v2.binpack"
+    download_zst "$DEFAULT_BINPACK" "$HF_BASE/${DEFAULT_BINPACK}.zst"
 }
 
 HAS_DATA_ARG=0
 HAS_THREADS_ARG=0
-for arg in "$@"; do
-    case "$arg" in
+IS_PLOT=0
+TRAIN_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --help|-h)
             usage
             exit 0
             ;;
+        --backend)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: missing value for --backend (expected cuda, rocm, or metal)" >&2
+                exit 1
+            fi
+            BACKEND="$2"
+            shift 2
+            ;;
+        --backend=*)
+            BACKEND="${1#*=}"
+            shift
+            ;;
         --plot)
-            exec "$CARGO" run --bin train_nnue --features train --release -- "$@"
+            IS_PLOT=1
+            TRAIN_ARGS+=("$1")
+            shift
             ;;
-        --data|--data=*)
+        --plot=*)
+            IS_PLOT=1
+            TRAIN_ARGS+=("$1")
+            shift
+            ;;
+        --data)
             HAS_DATA_ARG=1
+            TRAIN_ARGS+=("$1")
+            if [[ $# -ge 2 ]]; then
+                TRAIN_ARGS+=("$2")
+                shift 2
+            else
+                shift
+            fi
             ;;
-        --threads|--threads=*)
+        --data=*)
+            HAS_DATA_ARG=1
+            TRAIN_ARGS+=("$1")
+            shift
+            ;;
+        --threads)
             HAS_THREADS_ARG=1
+            TRAIN_ARGS+=("$1")
+            if [[ $# -ge 2 ]]; then
+                TRAIN_ARGS+=("$2")
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --threads=*)
+            HAS_THREADS_ARG=1
+            TRAIN_ARGS+=("$1")
+            shift
+            ;;
+        --output)
+            TRAIN_ARGS+=("$1")
+            if [[ $# -ge 2 ]]; then
+                OUTPUT_DIR="$2"
+                TRAIN_ARGS+=("$2")
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        --output=*)
+            OUTPUT_DIR="${1#*=}"
+            TRAIN_ARGS+=("$1")
+            shift
+            ;;
+        *)
+            TRAIN_ARGS+=("$1")
+            shift
             ;;
     esac
 done
+
+if [[ "$IS_PLOT" -eq 1 ]]; then
+    exec "$CARGO" run --bin train_nnue --features train --release -- "${TRAIN_ARGS[@]}"
+fi
+
+if [[ -z "$BACKEND" ]]; then
+    BACKEND="$(detect_backend)"
+fi
+
+case "$BACKEND" in
+    cuda|rocm|metal)
+        FEATURE="train-$BACKEND"
+        ;;
+    "")
+        echo "Error: could not auto-detect a GPU backend (bullet_lib v1.0 requires a GPU)." >&2
+        echo "Pass --backend cuda, --backend rocm, or --backend metal (or set BACKEND=...)." >&2
+        exit 1
+        ;;
+    *)
+        echo "Error: unsupported --backend '$BACKEND' (expected: cuda, rocm, or metal)." >&2
+        exit 1
+        ;;
+esac
 
 if [[ "$HAS_DATA_ARG" -eq 0 ]]; then
     ensure_data
@@ -98,6 +224,7 @@ fi
 echo ""
 echo "=============================================================="
 echo "  NNUE Training"
+echo "  backend: $BACKEND (--features $FEATURE)"
 if [[ "$HAS_THREADS_ARG" -eq 0 ]]; then
     echo "  threads: $THREADS"
 fi
@@ -107,15 +234,15 @@ fi
 echo "=============================================================="
 echo ""
 
-"$CARGO" run --bin train_nnue --features train --release -- \
+"$CARGO" run --bin train_nnue --features "$FEATURE" --release -- \
     "${EXTRA_ARGS[@]}" \
-    "$@"
+    "${TRAIN_ARGS[@]}"
 
-LATEST_CKPT="$(ls -dt checkpoints/duckchess_nnue-*/ 2>/dev/null | head -n 1 || true)"
+LATEST_CKPT="$(ls -dt "$OUTPUT_DIR"/duckchess_nnue-*/ 2>/dev/null | head -n 1 || true)"
 LATEST_CKPT="${LATEST_CKPT%/}"
 
 if [[ -z "$LATEST_CKPT" ]]; then
-    echo "Error: No checkpoint found in checkpoints/" >&2
+    echo "Error: No checkpoint found in $OUTPUT_DIR/" >&2
     exit 1
 fi
 

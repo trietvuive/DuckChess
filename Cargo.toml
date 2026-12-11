@@ -8,7 +8,12 @@ default-run = "duck_chess"
 
 [features]
 default = []
+# Mock GPU backend for typechecking, clippy, and `--plot` without GPU SDKs.
+# For actual GPU training, enable one of: train-cuda, train-rocm, train-metal.
 train = ["dep:bullet_lib"]
+train-cuda = ["train", "bullet_lib/cuda"]
+train-rocm = ["train", "bullet_lib/rocm"]
+train-metal = ["train", "bullet_lib/metal"]
 
 [dependencies]
 rand = "0.10"

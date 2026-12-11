@@ -1,14 +1,18 @@
-//! NNUE training binary using `bullet_lib`.
+//! NNUE training binary using `bullet_lib` v1.0.
 //!
-//! Requires the `train` feature:
+//! Requires a GPU backend feature (`train-cuda`, `train-rocm`, or `train-metal`):
 //!
 //! ```bash
-//! cargo run --bin train_nnue --features train --release -- \
+//! cargo run --bin train_nnue --features train-cuda --release -- \
 //!     --data data/ \
 //!     --superbatches 400 \
 //!     --lr 0.001 \
-//!     --wdl 0.75
+//!     --wdl-start 0.25 \
+//!     --wdl-end 0.50
 //! ```
+//!
+//! Building with `--features train` alone enables `bullet_lib`'s mock GPU
+//! backend (for typechecking, clippy, and `--plot` without GPU SDKs).
 //!
 //! `--data` accepts a single `.binpack` file or a directory (loads all
 //! `.binpack` files in it). Defaults to `data/`.
@@ -46,10 +50,15 @@ enum Command {
 struct TrainConfig {
     data: String,
     superbatches: usize,
-    initial_lr: f32,
-    wdl_proportion: f32,
-    threads: usize,
     batches_per_sb: usize,
+    initial_lr: f32,
+    final_lr: Option<f32>,
+    wdl_start: f32,
+    wdl_end: f32,
+    save_rate: usize,
+    threads: usize,
+    buffer_mb: usize,
+    output_dir: String,
 }
 
 impl Default for TrainConfig {
@@ -57,12 +66,26 @@ impl Default for TrainConfig {
         Self {
             data: "data".to_string(),
             superbatches: 400,
+            // 6104 * 16,384 = 100,007,936 (~100M positions per superbatch)
+            batches_per_sb: 6104,
             initial_lr: 0.001,
-            wdl_proportion: 0.75,
+            final_lr: None,
+            wdl_start: 0.25,
+            wdl_end: 0.50,
+            save_rate: 20,
             threads: 4,
-            batches_per_sb: 1024,
+            buffer_mb: 1024,
+            output_dir: "checkpoints".to_string(),
         }
     }
+}
+
+fn has_gpu_backend() -> bool {
+    cfg!(any(
+        feature = "train-cuda",
+        feature = "train-rocm",
+        feature = "train-metal"
+    ))
 }
 
 fn print_usage() {
@@ -73,10 +96,16 @@ fn print_usage() {
     println!("Options:");
     println!("  --data <path>            .binpack file or directory (default: data)");
     println!("  --superbatches <n>       number of superbatches (default: 400)");
+    println!("  --batches-per-sb <n>     batches per superbatch (default: 6104, ~100M pos/sb)");
     println!("  --lr <f32>               initial learning rate (default: 0.001)");
-    println!("  --wdl <f32>              WDL target proportion in [0, 1] (default: 0.75)");
-    println!("  --threads <n>            worker thread count (default: 4)");
-    println!("  --batches-per-sb <n>     batches per superbatch (default: 1024)");
+    println!("  --final-lr <f32>         final cosine-decay LR (default: 0.01 * --lr)");
+    println!("  --wdl <f32>              constant WDL target proportion in [0, 1]");
+    println!("  --wdl-start <f32>        linear WDL schedule start in [0, 1] (default: 0.25)");
+    println!("  --wdl-end <f32>          linear WDL schedule end in [0, 1] (default: 0.50)");
+    println!("  --save-rate <n>          checkpoint interval in superbatches (default: 20)");
+    println!("  --threads <n>            dataloader worker threads (default: 4)");
+    println!("  --buffer-mb <n>          shuffle buffer size in MiB (default: 1024)");
+    println!("  --output <dir>           checkpoint output directory (default: checkpoints)");
     println!("  --plot <log.txt>         chart loss from an existing training log");
     println!("  -h, --help               show this help");
 }
@@ -87,46 +116,64 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut i = 1;
 
     while i < args.len() {
-        let flag = args[i].as_str();
+        let arg = args[i].as_str();
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (arg, None),
+        };
+
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "--plot" => {
-                plot_path = Some(next_value(args, &mut i, flag)?);
+                plot_path = Some(take_value(args, &mut i, flag, inline_val)?);
             }
             "--data" => {
-                cfg.data = next_value(args, &mut i, flag)?;
+                cfg.data = take_value(args, &mut i, flag, inline_val)?;
             }
             "--superbatches" => {
-                let raw = next_value(args, &mut i, flag)?;
+                let raw = take_value(args, &mut i, flag, inline_val)?;
                 cfg.superbatches = parse_positive_usize(&raw, flag)?;
             }
+            "--batches-per-sb" => {
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.batches_per_sb = parse_positive_usize(&raw, flag)?;
+            }
             "--lr" => {
-                let raw = next_value(args, &mut i, flag)?;
-                let val: f32 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid value for {flag}: '{raw}'"))?;
-                if !(val.is_finite() && val > 0.0) {
-                    return Err(format!("{flag} must be a finite positive number"));
-                }
-                cfg.initial_lr = val;
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.initial_lr = parse_positive_f32(&raw, flag)?;
+            }
+            "--final-lr" => {
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.final_lr = Some(parse_positive_f32(&raw, flag)?);
             }
             "--wdl" => {
-                let raw = next_value(args, &mut i, flag)?;
-                let val: f32 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid value for {flag}: '{raw}'"))?;
-                if !(0.0..=1.0).contains(&val) {
-                    return Err(format!("{flag} must be in [0.0, 1.0]"));
-                }
-                cfg.wdl_proportion = val;
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                let val = parse_unit_f32(&raw, flag)?;
+                cfg.wdl_start = val;
+                cfg.wdl_end = val;
+            }
+            "--wdl-start" => {
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.wdl_start = parse_unit_f32(&raw, flag)?;
+            }
+            "--wdl-end" => {
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.wdl_end = parse_unit_f32(&raw, flag)?;
+            }
+            "--save-rate" => {
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.save_rate = parse_positive_usize(&raw, flag)?;
             }
             "--threads" => {
-                let raw = next_value(args, &mut i, flag)?;
+                let raw = take_value(args, &mut i, flag, inline_val)?;
                 cfg.threads = parse_positive_usize(&raw, flag)?;
             }
-            "--batches-per-sb" => {
-                let raw = next_value(args, &mut i, flag)?;
-                cfg.batches_per_sb = parse_positive_usize(&raw, flag)?;
+            "--buffer-mb" => {
+                let raw = take_value(args, &mut i, flag, inline_val)?;
+                cfg.buffer_mb = parse_positive_usize(&raw, flag)?;
+            }
+            "--output" => {
+                cfg.output_dir = take_value(args, &mut i, flag, inline_val)?;
             }
             other => {
                 return Err(format!("unknown argument: '{other}'"));
@@ -142,7 +189,15 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
-fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+fn take_value(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<String, String> {
+    if let Some(val) = inline_val {
+        return Ok(val.to_string());
+    }
     *i += 1;
     args.get(*i)
         .cloned()
@@ -155,6 +210,26 @@ fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
         .map_err(|_| format!("invalid integer for {flag}: '{raw}'"))?;
     if val == 0 {
         return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_f32(raw: &str, flag: &str) -> Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid value for {flag}: '{raw}'"))?;
+    if !(val.is_finite() && val > 0.0) {
+        return Err(format!("{flag} must be a finite positive number"));
+    }
+    Ok(val)
+}
+
+fn parse_unit_f32(raw: &str, flag: &str) -> Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid value for {flag}: '{raw}'"))?;
+    if !(0.0..=1.0).contains(&val) {
+        return Err(format!("{flag} must be in [0.0, 1.0]"));
     }
     Ok(val)
 }
@@ -179,7 +254,16 @@ fn main() {
 }
 
 fn run_training(cfg: &TrainConfig) {
-    let final_lr = cfg.initial_lr * 0.3f32.powi(5);
+    if !has_gpu_backend() {
+        eprintln!("Error: train_nnue was built with bullet_lib's mock GPU backend.");
+        eprintln!("bullet_lib v1.0 requires a GPU backend for training. Rebuild with one of:");
+        eprintln!("  --features train-cuda   (NVIDIA CUDA; requires CUDA_PATH)");
+        eprintln!("  --features train-rocm   (AMD ROCm/HIP; requires HIP_PATH)");
+        eprintln!("  --features train-metal  (Apple Silicon Metal)");
+        process::exit(1);
+    }
+
+    let final_lr = cfg.final_lr.unwrap_or(cfg.initial_lr * 0.01);
 
     let mut trainer = ValueTrainerBuilder::default()
         .dual_perspective()
@@ -213,21 +297,22 @@ fn run_training(cfg: &TrainConfig) {
             start_superbatch: 1,
             end_superbatch: cfg.superbatches,
         },
-        wdl_scheduler: wdl::ConstantWDL {
-            value: cfg.wdl_proportion,
+        wdl_scheduler: wdl::LinearWDL {
+            start: cfg.wdl_start,
+            end: cfg.wdl_end,
         },
         lr_scheduler: lr::CosineDecayLR {
             initial_lr: cfg.initial_lr,
             final_lr,
             final_superbatch: cfg.superbatches,
         },
-        save_rate: 20,
+        save_rate: cfg.save_rate,
     };
 
     let settings = LocalSettings {
         threads: cfg.threads,
         test_set: None,
-        output_directory: "checkpoints",
+        output_directory: &cfg.output_dir,
         batch_queue_size: 64,
     };
 
@@ -249,7 +334,6 @@ fn run_training(cfg: &TrainConfig) {
     println!("Total: {:.1} MB", total_size as f64 / 1_048_576.0);
     println!();
 
-    let buffer_size_mb = 512;
     fn filter(entry: &TrainingDataEntry) -> bool {
         entry.ply >= 16
             && !entry.pos.is_checked(entry.pos.side_to_move())
@@ -261,14 +345,17 @@ fn run_training(cfg: &TrainConfig) {
     let path_refs: Vec<&str> = data_files.iter().map(String::as_str).collect();
     let dataloader = loader::SfBinpackLoader::new_concat_multiple(
         &path_refs,
-        buffer_size_mb,
+        cfg.buffer_mb,
         cfg.threads,
         filter,
     );
 
     trainer.run(&schedule, &settings, &dataloader);
 
-    let log_path = format!("checkpoints/duckchess_nnue-{}/log.txt", cfg.superbatches);
+    let log_path = format!(
+        "{}/duckchess_nnue-{}/log.txt",
+        cfg.output_dir, cfg.superbatches
+    );
     if Path::new(&log_path).exists() {
         println!();
         plot_log(&log_path);
