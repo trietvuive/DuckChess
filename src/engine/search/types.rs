@@ -1,109 +1,150 @@
-//! Search limits, stats, constants, and context types.
+//! Search limits, score formatting, search info/results, and shared constants.
 
-use shakmaty::Move;
+use std::fmt;
+use std::time::Duration;
 
-#[derive(Clone, Debug)]
+use shakmaty::{CastlingMode, Move};
+
+pub const MAX_DEPTH: u32 = 64;
+pub const MAX_PLY: usize = 128;
+pub const MATE_SCORE: i32 = 29_000;
+pub const MAX_THREADS: usize = 256;
+pub const MAX_MULTI_PV: usize = 256;
+pub const MAX_RANDOMNESS: u32 = 1000;
+
+pub(super) const INFINITY: i32 = 30_000;
+pub(super) const MATE_THRESHOLD: i32 = MATE_SCORE - MAX_PLY as i32;
+pub(super) const DRAW_SCORE: i32 = 0;
+
+/// Search constraints parsed from a UCI `go` command or constructed programmatically.
+#[derive(Debug, Clone, Default)]
 pub struct SearchLimits {
-    pub depth: Option<i32>,
+    pub depth: Option<u32>,
     pub nodes: Option<u64>,
-    pub movetime: Option<u64>,
-    pub wtime: Option<u64>,
-    pub btime: Option<u64>,
-    pub winc: Option<u64>,
-    pub binc: Option<u64>,
+    pub movetime: Option<Duration>,
+    pub wtime: Option<Duration>,
+    pub btime: Option<Duration>,
+    pub winc: Option<Duration>,
+    pub binc: Option<Duration>,
     pub movestogo: Option<u32>,
+    pub mate: Option<u32>,
     pub infinite: bool,
-    /// Number of principal variations to report (1 = best line only).
-    pub multi_pv: u32,
+    pub searchmoves: Vec<Move>,
 }
 
-impl Default for SearchLimits {
-    fn default() -> Self {
-        Self {
-            depth: None,
-            nodes: None,
-            movetime: None,
-            wtime: None,
-            btime: None,
-            winc: None,
-            binc: None,
-            movestogo: None,
-            infinite: false,
-            multi_pv: 1,
+/// Evaluation score reported to callers / UCI (`cp` or `mate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Score {
+    Cp(i32),
+    Mate(i32),
+}
+
+impl Score {
+    /// Convert an internal search score into centipawns or mate-in-N moves.
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        if raw >= MATE_THRESHOLD {
+            let plies = MATE_SCORE - raw;
+            if plies <= 0 {
+                Self::Mate(1)
+            } else {
+                Self::Mate((plies + 1) / 2)
+            }
+        } else if raw <= -MATE_THRESHOLD {
+            let plies = MATE_SCORE + raw;
+            if plies <= 0 {
+                Self::Mate(0)
+            } else {
+                Self::Mate(-((plies + 1) / 2))
+            }
+        } else {
+            Self::Cp(raw)
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct SearchStats {
+impl fmt::Display for Score {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Cp(cp) => write!(f, "cp {cp}"),
+            Self::Mate(moves) => write!(f, "mate {moves}"),
+        }
+    }
+}
+
+/// Structured search progress update emitted after each completed iteration / PV line.
+#[derive(Debug, Clone)]
+pub struct SearchInfo {
+    pub depth: u32,
+    pub seldepth: u32,
+    pub multipv: usize,
+    pub score: Score,
     pub nodes: u64,
-    pub qnodes: u64,
-    pub tt_hits: u64,
-    pub tt_cutoffs: u64,
+    pub nps: u64,
+    pub hashfull: u32,
+    pub time: Duration,
+    pub pv: Vec<Move>,
 }
 
-pub const INFINITY: i32 = 30000;
-pub const MATE_SCORE: i32 = 29000;
-pub const DRAW_SCORE: i32 = 0;
-pub const MAX_DEPTH: i32 = 64;
-
-/// Search context holds the current search state and bounds.
-/// Used to reduce argument count when passing search parameters.
-#[derive(Clone, Copy)]
-pub struct SearchContext {
-    /// Current search depth remaining.
-    pub depth: i32,
-    /// Alpha bound (lower bound on achievable score).
-    pub alpha: i32,
-    /// Beta bound (upper bound on acceptable score).
-    pub beta: i32,
-    /// Ply from root (0 = root).
-    pub ply: usize,
-    /// Whether this is a principal variation node.
-    pub is_pv: bool,
-    /// Whether the side to move is in check.
-    pub in_check: bool,
-    /// Transposition table hash.
-    pub hash: u64,
-}
-
-impl SearchContext {
-    /// Negate bounds for recursive call.
+impl SearchInfo {
+    /// Format this progress snapshot as a UCI `info` line.
     #[must_use]
-    pub const fn negate(self) -> Self {
-        Self {
-            alpha: -self.beta,
-            beta: -self.alpha,
-            ..self
+    pub fn to_uci_string(&self) -> String {
+        let mut out = format!(
+            "info depth {} seldepth {} multipv {} score {} nodes {} nps {} hashfull {} time {}",
+            self.depth,
+            self.seldepth,
+            self.multipv.max(1),
+            self.score,
+            self.nodes,
+            self.nps,
+            self.hashfull,
+            self.time.as_millis(),
+        );
+        if !self.pv.is_empty() {
+            out.push_str(" pv");
+            for mv in &self.pv {
+                out.push(' ');
+                out.push_str(&mv.to_uci(CastlingMode::Standard).to_string());
+            }
         }
-    }
-
-    /// Increment ply for recursive descent.
-    #[must_use]
-    pub const fn next_ply(self) -> Self {
-        Self {
-            ply: self.ply + 1,
-            ..self
-        }
-    }
-
-    /// Decrement depth by 1 for normal recursive calls.
-    #[must_use]
-    pub const fn descend(self) -> Self {
-        Self {
-            depth: self.depth - 1,
-            ..self
-        }
+        out
     }
 }
 
-/// Move search context for searching a single move.
-#[derive(Clone, Copy)]
-pub struct MoveContext<'a> {
-    /// The move to search.
-    pub mv: &'a Move,
-    /// Index in the move list.
-    pub index: usize,
-    /// Parent search context.
-    pub search: SearchContext,
+/// Final outcome returned by [`super::Searcher::search`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchResult {
+    pub best_move: Option<Move>,
+    pub ponder_move: Option<Move>,
+    pub score: i32,
+    pub depth: u32,
+    pub nodes: u64,
+    pub pv: Vec<Move>,
+}
+
+/// Convert a root-relative search score to a node-relative TT score.
+#[inline]
+pub(super) fn score_to_tt(score: i32, ply: usize) -> i16 {
+    let adjusted = if score >= MATE_THRESHOLD {
+        score + ply as i32
+    } else if score <= -MATE_THRESHOLD {
+        score - ply as i32
+    } else {
+        score
+    };
+    adjusted.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// Convert a node-relative TT score back to a root-relative search score.
+#[inline]
+pub(super) const fn score_from_tt(score: i16, ply: usize) -> i32 {
+    let s = score as i32;
+    if s >= MATE_THRESHOLD {
+        s - ply as i32
+    } else if s <= -MATE_THRESHOLD {
+        s + ply as i32
+    } else {
+        s
+    }
 }

@@ -1,20 +1,7 @@
-//! Move-generation regression: known perft counts (shakmaty rules). Not affected by eval changes.
+//! Move-generation regression tests against known perft counts.
 
-use shakmaty::{CastlingMode, Chess, Position, fen::Fen};
-
-fn perft(pos: &Chess, depth: u32) -> u64 {
-    if depth == 0 {
-        return 1;
-    }
-    let moves = pos.legal_moves();
-    if depth == 1 {
-        return moves.len() as u64;
-    }
-    moves
-        .iter()
-        .map(|mv| perft(&pos.clone().play(mv).unwrap(), depth - 1))
-        .sum()
-}
+use duck_chess::engine::perft;
+use shakmaty::{CastlingMode, Chess, fen::Fen};
 
 fn from_fen(fen: &str) -> Chess {
     let f: Fen = fen.parse().unwrap();
@@ -30,6 +17,11 @@ struct Case {
 #[test]
 fn perft_regression_suite() {
     const CASES: &[Case] = &[
+        Case {
+            fen: "startpos",
+            depth: 0,
+            expect: 1,
+        },
         Case {
             fen: "startpos",
             depth: 1,
@@ -48,7 +40,7 @@ fn perft_regression_suite() {
         Case {
             fen: "startpos",
             depth: 4,
-            expect: 197281,
+            expect: 197_281,
         },
         Case {
             fen: "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -63,7 +55,7 @@ fn perft_regression_suite() {
         Case {
             fen: "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
             depth: 3,
-            expect: 97862,
+            expect: 97_862,
         },
         Case {
             fen: "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
