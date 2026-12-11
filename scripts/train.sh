@@ -212,6 +212,11 @@ case "$BACKEND" in
         ;;
 esac
 
+if [[ "$BACKEND" == "rocm" && -z "${HIP_PATH:-}" && -d /opt/rocm ]]; then
+    export HIP_PATH=/opt/rocm
+    export LD_LIBRARY_PATH="/opt/rocm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
 if [[ "$HAS_DATA_ARG" -eq 0 ]]; then
     ensure_data
 fi
