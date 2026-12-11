@@ -76,6 +76,8 @@ pub(super) struct SearchWorker {
     pub(super) root_history_len: usize,
     pub(super) external_stop: Arc<AtomicBool>,
     pub(super) internal_stop: Arc<AtomicBool>,
+    pub(super) helper_stop: Arc<AtomicBool>,
+    pub(super) is_main: bool,
     pub(super) start_time: Instant,
     pub(super) time_limit: Option<Duration>,
     pub(super) node_limit: Option<u64>,
@@ -98,6 +100,8 @@ impl SearchWorker {
         root_hash: u64,
         external_stop: Arc<AtomicBool>,
         internal_stop: Arc<AtomicBool>,
+        helper_stop: Arc<AtomicBool>,
+        is_main: bool,
         start_time: Instant,
         time_limit: Option<Duration>,
         node_limit: Option<u64>,
@@ -111,7 +115,14 @@ impl SearchWorker {
         // Index of the root position in `hash_stack`.
         let root_history_len = hash_stack.len() - 1;
 
-        let check_interval = node_limit.map_or(1024, |limit| (limit / 8).clamp(1, 1024));
+        let time_interval = match time_limit {
+            Some(limit) if limit <= Duration::from_millis(25) => 64,
+            Some(limit) if limit <= Duration::from_millis(100) => 256,
+            Some(limit) if limit <= Duration::from_millis(500) => 512,
+            _ => 1024,
+        };
+        let check_interval =
+            node_limit.map_or(time_interval, |limit| (limit / 8).clamp(1, time_interval));
         let (nnue_stack, margin_scale) = match evaluator.backend() {
             EvalKind::Nnue => (Some(AccumulatorStack::new(root_pos)), 2),
             EvalKind::Material => (None, 1),
@@ -133,6 +144,8 @@ impl SearchWorker {
             root_history_len,
             external_stop,
             internal_stop,
+            helper_stop,
+            is_main,
             start_time,
             time_limit,
             node_limit,
@@ -196,7 +209,9 @@ impl SearchWorker {
         if self.aborted {
             return true;
         }
-        if self.external_stop.load(Ordering::Relaxed) || self.internal_stop.load(Ordering::Relaxed)
+        if self.external_stop.load(Ordering::Relaxed)
+            || self.internal_stop.load(Ordering::Relaxed)
+            || (!self.is_main && self.helper_stop.load(Ordering::Relaxed))
         {
             self.aborted = true;
             return true;
@@ -206,6 +221,7 @@ impl SearchWorker {
         {
             self.aborted = true;
             self.internal_stop.store(true, Ordering::Relaxed);
+            self.helper_stop.store(true, Ordering::Relaxed);
             return true;
         }
         if self.allow_time_abort
@@ -214,7 +230,10 @@ impl SearchWorker {
                 .is_some_and(|limit| self.start_time.elapsed() >= limit)
         {
             self.aborted = true;
-            self.internal_stop.store(true, Ordering::Relaxed);
+            if self.is_main {
+                self.internal_stop.store(true, Ordering::Relaxed);
+                self.helper_stop.store(true, Ordering::Relaxed);
+            }
             return true;
         }
         false
@@ -332,6 +351,13 @@ impl SearchWorker {
 
         let count = legals.len().min(MAX_MOVES);
         for i in 0..count {
+            if i > 0 && self.poll_limits() {
+                return RootOutcome {
+                    best_move: None,
+                    score: 0,
+                    pv: Vec::new(),
+                };
+            }
             pick_next_move(&mut legals, &mut scores, i);
             let mv = legals[i].clone();
             let packed = PackedMove::from_move(&mv);

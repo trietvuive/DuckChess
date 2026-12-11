@@ -43,6 +43,7 @@ DuckChess works with any UCI-compatible chess GUI (such as En Croissant or [Pawn
 | `OwnBook` | check | `true` | `true` / `false` | Play moves from the loaded opening book |
 | `BookPath` | string | `<empty>` | file path | Path to a `.pgn` or `.epd` opening book |
 | `Randomness` | spin | `0` | `0` – `1000` | Centipawn window for randomized root move selection |
+| `Move Overhead` | spin | `100` | `0` – `5000` | Time safety buffer in milliseconds for GUI/network lag |
 
 ### Debug Commands
 

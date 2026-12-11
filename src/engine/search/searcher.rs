@@ -13,17 +13,22 @@ use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB, Transposition
 
 use super::negamax::{SearchWorker, Window};
 use super::types::{
-    DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_DEPTH, MAX_MULTI_PV, MAX_RANDOMNESS,
-    MAX_THREADS, Score, SearchInfo, SearchLimits, SearchResult,
+    DEFAULT_MOVE_OVERHEAD_MS, DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_DEPTH,
+    MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS, Score,
+    SearchInfo, SearchLimits, SearchResult,
 };
 
-const MOVE_OVERHEAD_MS: u64 = 25;
+const EMERGENCY_USABLE_MS: u64 = 20;
+const EMERGENCY_HARD_CAP_MS: u64 = 5;
+const MIN_HELPER_BUDGET: Duration = Duration::from_millis(10);
 
 /// Soft and hard time limits for a single search.
-#[derive(Clone, Copy, Debug)]
-struct TimeBudget {
-    soft: Duration,
-    hard: Duration,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeBudget {
+    pub optimal: Duration,
+    pub soft: Duration,
+    pub hard: Duration,
+    pub emergency: bool,
 }
 
 /// Stateful search engine holding transposition table and search configuration.
@@ -33,6 +38,7 @@ pub struct Searcher {
     num_threads: usize,
     multi_pv: usize,
     randomness: u32,
+    move_overhead_ms: u64,
 }
 
 impl Searcher {
@@ -49,6 +55,7 @@ impl Searcher {
             num_threads: 1,
             multi_pv: 1,
             randomness: 0,
+            move_overhead_ms: DEFAULT_MOVE_OVERHEAD_MS,
         }
     }
 
@@ -95,6 +102,15 @@ impl Searcher {
         self.randomness
     }
 
+    pub fn set_move_overhead_ms(&mut self, overhead_ms: u64) {
+        self.move_overhead_ms = overhead_ms.clamp(MIN_MOVE_OVERHEAD_MS, MAX_MOVE_OVERHEAD_MS);
+    }
+
+    #[must_use]
+    pub const fn move_overhead_ms(&self) -> u64 {
+        self.move_overhead_ms
+    }
+
     pub fn set_eval_kind(&mut self, kind: EvalKind) {
         self.evaluator.set_backend(kind);
     }
@@ -110,14 +126,60 @@ impl Searcher {
         self.evaluator.evaluate(pos)
     }
 
-    /// Compute the optimal per-move time allocation from UCI time controls, if any.
+    /// Compute the optimal per-move time allocation from UCI time controls using the
+    /// default move overhead (`DEFAULT_MOVE_OVERHEAD_MS`), if any.
     #[must_use]
     pub fn calculate_time(limits: &SearchLimits, side: Color) -> Option<Duration> {
+        Self::calculate_time_budget_with_overhead(limits, side, DEFAULT_MOVE_OVERHEAD_MS, 0)
+            .map(|b| b.optimal)
+    }
+
+    /// Compute `(optimal, soft, hard, emergency)` time limits using this searcher's
+    /// configured `Move Overhead` and `Randomness`.
+    #[must_use]
+    pub fn calculate_time_budget(&self, limits: &SearchLimits, side: Color) -> Option<TimeBudget> {
+        Self::calculate_time_budget_with_overhead(
+            limits,
+            side,
+            self.move_overhead_ms,
+            self.randomness,
+        )
+    }
+
+    /// Compute `(optimal, soft, hard, emergency)` time limits from UCI time controls
+    /// with an explicit `move_overhead_ms` safety buffer.
+    #[must_use]
+    pub fn calculate_time_budget_with_overhead(
+        limits: &SearchLimits,
+        side: Color,
+        move_overhead_ms: u64,
+        randomness: u32,
+    ) -> Option<TimeBudget> {
         if limits.infinite {
             return None;
         }
         if let Some(mt) = limits.movetime {
-            return Some(mt);
+            if mt.is_zero() {
+                return Some(TimeBudget {
+                    optimal: Duration::ZERO,
+                    soft: Duration::ZERO,
+                    hard: Duration::ZERO,
+                    emergency: true,
+                });
+            }
+            // Reserve a small tail for the final-depth randomness scout pass when enabled.
+            let soft = if randomness > 0 {
+                let ms = u64::try_from(mt.as_millis()).unwrap_or(u64::MAX);
+                Duration::from_millis(((ms * 75) / 100).max(1))
+            } else {
+                mt
+            };
+            return Some(TimeBudget {
+                optimal: mt,
+                soft,
+                hard: mt,
+                emergency: false,
+            });
         }
 
         let time = match side {
@@ -130,55 +192,76 @@ impl Searcher {
         }
         .unwrap_or(Duration::ZERO);
 
-        let moves_to_go = u64::from(limits.movestogo.unwrap_or(28).max(1));
         let time_ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
         let inc_ms = u64::try_from(inc.as_millis()).unwrap_or(u64::MAX);
+        let overhead_ms = move_overhead_ms.clamp(MIN_MOVE_OVERHEAD_MS, MAX_MOVE_OVERHEAD_MS);
+        let usable_ms = time_ms.saturating_sub(overhead_ms);
 
-        let usable_ms = time_ms.saturating_sub(MOVE_OVERHEAD_MS).max(1);
-        let alloc_ms = (usable_ms / moves_to_go + (inc_ms * 3) / 4)
-            .min(usable_ms / 2)
-            .max(1);
-        Some(Duration::from_millis(alloc_ms))
-    }
-
-    /// Compute `(soft, hard)` time limits from UCI time controls.
-    fn calculate_time_budget(
-        limits: &SearchLimits,
-        side: Color,
-        randomness: u32,
-    ) -> Option<TimeBudget> {
-        if limits.infinite {
-            return None;
+        // Emergency low-clock mode: complete depth 1 and play immediately so we never flag.
+        if usable_ms <= EMERGENCY_USABLE_MS {
+            let hard_ms = usable_ms.min(EMERGENCY_HARD_CAP_MS);
+            return Some(TimeBudget {
+                optimal: Duration::from_millis(hard_ms),
+                soft: Duration::ZERO,
+                hard: Duration::from_millis(hard_ms),
+                emergency: true,
+            });
         }
-        if let Some(mt) = limits.movetime {
-            // Reserve a small tail for the final-depth randomness scout pass when enabled.
-            let soft = if randomness > 0 {
-                let ms = u64::try_from(mt.as_millis()).unwrap_or(u64::MAX);
-                Duration::from_millis(((ms * 75) / 100).max(1))
+
+        // Strict per-move hard cap leaving a guaranteed safety reserve on top of move overhead.
+        let max_hard_ms = if let Some(mtg) = limits.movestogo {
+            let m = u64::from(mtg.max(1));
+            if m == 1 {
+                (usable_ms * 60) / 100
             } else {
-                mt
-            };
-            return Some(TimeBudget { soft, hard: mt });
+                (usable_ms / m.min(5)).min((usable_ms * 45) / 100)
+            }
+        } else if inc_ms == 0 {
+            // Sudden death: never risk more than 20% of usable clock on a single move.
+            usable_ms / 5
+        } else {
+            // Increment games: keep at least 60% of usable clock in reserve (increment arrives after move).
+            (usable_ms * 40) / 100
         }
+        .max(1);
 
-        let time = match side {
-            Color::White => limits.wtime,
-            Color::Black => limits.btime,
-        }?;
-        let optimal = Self::calculate_time(limits, side)?;
-        let optimal_ms = u64::try_from(optimal.as_millis()).unwrap_or(u64::MAX);
-        let time_ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-        let usable_ms = time_ms.saturating_sub(MOVE_OVERHEAD_MS).max(1);
+        let divisor = if let Some(mtg) = limits.movestogo {
+            u64::from(mtg.max(1)).saturating_add(1)
+        } else if inc_ms == 0 {
+            if usable_ms < 5_000 {
+                50
+            } else if usable_ms < 15_000 {
+                45
+            } else {
+                40
+            }
+        } else {
+            34
+        };
 
-        let soft_ms = ((optimal_ms * 55) / 100).max(1);
-        let hard_ms = optimal_ms
-            .saturating_mul(3)
-            .min((usable_ms * 75) / 100)
-            .max(optimal_ms);
+        let inc_bonus = (inc_ms.saturating_mul(3)) / 4;
+        let optimal_ms = (usable_ms / divisor)
+            .saturating_add(inc_bonus)
+            .min(max_hard_ms)
+            .max(1);
+
+        let soft_ms = ((optimal_ms.saturating_mul(55)) / 100)
+            .min(max_hard_ms)
+            .max(1);
+
+        let hard_ms = if inc_ms == 0 && limits.movestogo.is_none() {
+            optimal_ms.saturating_mul(2)
+        } else {
+            (optimal_ms.saturating_mul(22)) / 10
+        }
+        .min(max_hard_ms)
+        .max(soft_ms);
 
         Some(TimeBudget {
+            optimal: Duration::from_millis(optimal_ms),
             soft: Duration::from_millis(soft_ms),
             hard: Duration::from_millis(hard_ms),
+            emergency: false,
         })
     }
 
@@ -227,11 +310,12 @@ impl Searcher {
         self.tt.new_search();
 
         let start_time = Instant::now();
-        let time_budget = Self::calculate_time_budget(limits, pos.turn(), self.randomness);
+        let time_budget = self.calculate_time_budget(limits, pos.turn());
         let hard_limit = time_budget.map(|b| b.hard);
         let max_depth = limits.depth.map_or(MAX_DEPTH, |d| d.clamp(1, MAX_DEPTH));
         let root_hash = position_hash(pos);
         let internal_stop = Arc::new(AtomicBool::new(false));
+        let helper_stop = Arc::new(AtomicBool::new(false));
         let global_nodes = Arc::new(AtomicU64::new(0));
 
         let mut main_worker = Box::new(SearchWorker::new(
@@ -242,13 +326,20 @@ impl Searcher {
             root_hash,
             Arc::clone(&stop),
             Arc::clone(&internal_stop),
+            Arc::clone(&helper_stop),
+            true,
             start_time,
             hard_limit,
             limits.nodes,
             Arc::clone(&global_nodes),
         ));
 
-        let num_helpers = self.num_threads.saturating_sub(1);
+        let skip_helpers = time_budget.is_some_and(|b| b.emergency || b.hard < MIN_HELPER_BUDGET);
+        let num_helpers = if skip_helpers {
+            0
+        } else {
+            self.num_threads.saturating_sub(1)
+        };
         if num_helpers == 0 {
             self.run_main_iterative(
                 &mut main_worker,
@@ -274,6 +365,8 @@ impl Searcher {
                         root_hash,
                         Arc::clone(&stop),
                         Arc::clone(&internal_stop),
+                        Arc::clone(&helper_stop),
+                        false,
                         start_time,
                         hard_limit,
                         node_limit,
@@ -303,6 +396,7 @@ impl Searcher {
                     time_budget,
                     &mut on_info,
                 );
+                helper_stop.store(true, Ordering::Relaxed);
                 internal_stop.store(true, Ordering::Relaxed);
                 res
             })
@@ -464,21 +558,31 @@ impl Searcher {
                 break;
             }
 
-            // Soft time management: stop starting new iterations past soft limit,
-            // extending toward hard limit if the best move changed or score dropped.
-            if let Some(budget) = time_budget
-                && budget.soft < budget.hard
-            {
-                let effective_soft = if best_move_changed && score_drop {
-                    budget.soft.saturating_mul(2).min(budget.hard)
-                } else if best_move_changed || score_drop {
-                    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
-                    Duration::from_millis((soft_ms.saturating_mul(3)) / 2).min(budget.hard)
-                } else if stable_iters >= 4 && depth >= 6 && limits.movetime.is_none() {
-                    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
-                    Duration::from_millis(((soft_ms * 85) / 100).max(1))
-                } else {
+            // Time management: stop immediately on emergency low clock or hard limit,
+            // and scale soft limit by best-move stability/instability (never past hard limit).
+            if let Some(budget) = time_budget {
+                if budget.emergency || elapsed >= budget.hard {
+                    break;
+                }
+
+                let effective_soft = if limits.movetime.is_some() {
                     budget.soft
+                } else {
+                    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
+                    if best_move_changed && score_drop {
+                        Duration::from_millis((soft_ms.saturating_mul(180)) / 100)
+                    } else if best_move_changed || score_drop {
+                        Duration::from_millis((soft_ms.saturating_mul(140)) / 100)
+                    } else if stable_iters >= 6 && depth >= 5 {
+                        Duration::from_millis(((soft_ms.saturating_mul(65)) / 100).max(1))
+                    } else if stable_iters >= 4 && depth >= 5 {
+                        Duration::from_millis(((soft_ms.saturating_mul(75)) / 100).max(1))
+                    } else if stable_iters >= 2 && depth >= 5 {
+                        Duration::from_millis(((soft_ms.saturating_mul(85)) / 100).max(1))
+                    } else {
+                        budget.soft
+                    }
+                    .min(budget.hard)
                 };
 
                 if elapsed >= effective_soft {
@@ -487,29 +591,35 @@ impl Searcher {
             }
         }
 
+        // Stop Lazy SMP helpers immediately once main iterative deepening finishes.
+        worker.helper_stop.store(true, Ordering::Relaxed);
+
         // Apply fast randomness scout pass once at the final completed depth.
         if self.randomness > 0
             && best_result.depth >= 1
             && root_moves.len() > 1
             && !worker.aborted
+            && !time_budget.is_some_and(|b| b.emergency)
             && let Some(ref bm) = best_result.best_move
         {
             worker.allow_time_abort = true;
-            let candidates = worker.collect_random_candidates(
-                pos,
-                root_moves,
-                best_result.depth as i32,
-                bm,
-                best_result.score,
-                best_result.pv.clone(),
-                self.randomness,
-            );
-            if !candidates.is_empty() {
-                let chosen = &candidates[rand::random_range(0..candidates.len())];
-                best_result.best_move = Some(chosen.mv.clone());
-                best_result.score = chosen.score;
-                best_result.ponder_move = chosen.pv.get(1).cloned();
-                best_result.pv = chosen.pv.clone();
+            if !worker.poll_limits() {
+                let candidates = worker.collect_random_candidates(
+                    pos,
+                    root_moves,
+                    best_result.depth as i32,
+                    bm,
+                    best_result.score,
+                    best_result.pv.clone(),
+                    self.randomness,
+                );
+                if !candidates.is_empty() {
+                    let chosen = &candidates[rand::random_range(0..candidates.len())];
+                    best_result.best_move = Some(chosen.mv.clone());
+                    best_result.score = chosen.score;
+                    best_result.ponder_move = chosen.pv.get(1).cloned();
+                    best_result.pv = chosen.pv.clone();
+                }
             }
         }
 

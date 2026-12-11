@@ -6,7 +6,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use duck_chess::engine::search::{
-    DEFAULT_HASH_MB, MAX_HASH_MB, MAX_MULTI_PV, MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB,
+    DEFAULT_HASH_MB, DEFAULT_MOVE_OVERHEAD_MS, MAX_HASH_MB, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV,
+    MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS,
 };
 use duck_chess::uci::parser::{GoParams, UciCommand, parse_command};
 use duck_chess::{EvalKind, Uci, position_hash};
@@ -107,6 +108,7 @@ impl io::Write for ChannelWriter {
 fn uci_handshake_and_defaults() {
     let mut uci = Uci::new();
     assert_eq!(uci.hash_mb(), DEFAULT_HASH_MB);
+    assert_eq!(uci.move_overhead_ms(), DEFAULT_MOVE_OVERHEAD_MS);
     assert_eq!(uci.eval_kind(), EvalKind::Nnue);
     assert_eq!(uci.position().legal_moves().len(), 20);
     assert_eq!(uci.history(), &[position_hash(&Chess::default())]);
@@ -120,6 +122,9 @@ fn uci_handshake_and_defaults() {
     assert!(out.contains("option name Eval type combo default NNUE var NNUE var Material"));
     assert!(out.contains("option name OwnBook type check default true"));
     assert!(out.contains("option name BookPath type string default <empty>"));
+    assert!(out.contains(&format!(
+        "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min {MIN_MOVE_OVERHEAD_MS} max {MAX_MOVE_OVERHEAD_MS}"
+    )));
     assert!(out.contains("uciok"));
     assert!(out.contains("readyok"));
 }
@@ -179,6 +184,7 @@ fn setoption_clamping_and_eval_and_book() {
          setoption name Threads value 9999\n\
          setoption name Multi PV value 9999\n\
          setoption name Randomness value 99999\n\
+         setoption name Move Overhead value 99999\n\
          setoption name Eval value Material\n\
          setoption name OwnBook value false\n\
          setoption name BookPath value nonexistent_book.pgn\n\
@@ -189,8 +195,20 @@ fn setoption_clamping_and_eval_and_book() {
     assert_eq!(uci.threads(), MAX_THREADS);
     assert_eq!(uci.multi_pv(), MAX_MULTI_PV);
     assert_eq!(uci.randomness(), MAX_RANDOMNESS);
+    assert_eq!(uci.move_overhead_ms(), MAX_MOVE_OVERHEAD_MS);
     assert_eq!(uci.eval_kind(), EvalKind::Material);
     assert!(!uci.own_book());
+
+    // Move Overhead accepts valid values, clamps negative to min, and ignores non-numeric input.
+    run_script(
+        &mut uci,
+        "setoption name Move Overhead value 250\n\
+         setoption name Move Overhead value not_a_number\n\
+         quit\n",
+    );
+    assert_eq!(uci.move_overhead_ms(), 250);
+    run_script(&mut uci, "setoption name move_overhead value -42\nquit\n");
+    assert_eq!(uci.move_overhead_ms(), MIN_MOVE_OVERHEAD_MS);
 
     // Switch back to NNUE, enable book, and verify book probe plays a legal move immediately.
     let book_script = format!(

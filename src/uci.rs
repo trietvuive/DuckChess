@@ -16,8 +16,9 @@ use crate::engine::book::OpeningBook;
 use crate::engine::eval::EvalKind;
 use crate::engine::position_hash;
 use crate::engine::search::{
-    DEFAULT_HASH_MB, MAX_HASH_MB, MAX_MULTI_PV, MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB,
-    SearchLimits, SearchResult, Searcher,
+    DEFAULT_HASH_MB, DEFAULT_MOVE_OVERHEAD_MS, MAX_HASH_MB, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV,
+    MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS, SearchLimits, SearchResult,
+    Searcher,
 };
 
 use parser::{GoParams, UciCommand, parse_command};
@@ -110,6 +111,12 @@ impl Uci {
     #[must_use]
     pub fn randomness(&self) -> u32 {
         self.searcher.randomness()
+    }
+
+    /// Configured `Move Overhead` option value in milliseconds.
+    #[must_use]
+    pub fn move_overhead_ms(&self) -> u64 {
+        self.searcher.move_overhead_ms()
     }
 
     /// Whether the opening book is enabled (`OwnBook`).
@@ -284,6 +291,10 @@ impl Uci {
             writer,
             "option name Randomness type spin default 0 min 0 max {MAX_RANDOMNESS}"
         )?;
+        writeln!(
+            writer,
+            "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min {MIN_MOVE_OVERHEAD_MS} max {MAX_MOVE_OVERHEAD_MS}"
+        )?;
         writeln!(writer, "uciok")
     }
 
@@ -351,6 +362,12 @@ impl Uci {
             "randomness" => {
                 if let Ok(cp) = val.parse::<u32>() {
                     self.searcher.set_randomness(cp.min(MAX_RANDOMNESS));
+                }
+            }
+            "moveoverhead" => {
+                if let Ok(ms) = val.parse::<i64>() {
+                    let non_neg = u64::try_from(ms.max(0)).unwrap_or(0);
+                    self.searcher.set_move_overhead_ms(non_neg);
                 }
             }
             "clearhash" => {

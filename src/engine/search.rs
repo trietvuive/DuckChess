@@ -8,9 +8,10 @@ mod see;
 mod types;
 
 pub use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB};
-pub use searcher::Searcher;
+pub use searcher::{Searcher, TimeBudget};
 pub use see::see_ge;
 pub use types::{
-    MATE_SCORE, MAX_DEPTH, MAX_MULTI_PV, MAX_PLY, MAX_RANDOMNESS, MAX_THREADS, Score, SearchInfo,
-    SearchLimits, SearchResult,
+    DEFAULT_MOVE_OVERHEAD_MS, MATE_SCORE, MAX_DEPTH, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_PLY,
+    MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS, Score, SearchInfo, SearchLimits,
+    SearchResult,
 };

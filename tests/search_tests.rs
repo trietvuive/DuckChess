@@ -7,7 +7,8 @@ use std::time::Duration;
 use duck_chess::engine::eval::EvalKind;
 use duck_chess::engine::position_hash;
 use duck_chess::engine::search::{
-    MATE_SCORE, MIN_HASH_MB, Score, SearchInfo, SearchLimits, Searcher, see_ge,
+    DEFAULT_MOVE_OVERHEAD_MS, MATE_SCORE, MAX_MOVE_OVERHEAD_MS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS,
+    Score, SearchInfo, SearchLimits, Searcher, see_ge,
 };
 use duck_chess::engine::tt::{PackedMove, TTFlag, TranspositionTable};
 use shakmaty::{CastlingMode, Chess, Color, Position, fen::Fen, uci::UciMove};
@@ -642,5 +643,264 @@ fn score_formatting_and_time_calculation_edge_cases() {
     assert_eq!(
         Searcher::calculate_time(&mt, Color::Black),
         Some(Duration::from_millis(250))
+    );
+}
+
+#[test]
+fn time_budget_80_move_schedules_never_flag() {
+    let overhead_ms = DEFAULT_MOVE_OVERHEAD_MS;
+
+    // Helper: simulate an 80-move game under both realistic (optimal) and worst-case (hard) spend.
+    let simulate_sudden_death = |initial_ms: u64, min_end_optimal_ms: u64| {
+        for use_hard in [false, true] {
+            let mut clock_ms = initial_ms;
+            for mv_idx in 0..80 {
+                let limits = SearchLimits {
+                    wtime: Some(Duration::from_millis(clock_ms)),
+                    winc: Some(Duration::ZERO),
+                    ..Default::default()
+                };
+                let budget = Searcher::calculate_time_budget_with_overhead(
+                    &limits,
+                    Color::White,
+                    overhead_ms,
+                    0,
+                )
+                .expect("budget");
+                let usable = Duration::from_millis(clock_ms.saturating_sub(overhead_ms));
+                assert!(
+                    budget.hard <= usable,
+                    "move {}: hard {:?} > usable {:?} (clock {}ms)",
+                    mv_idx + 1,
+                    budget.hard,
+                    usable,
+                    clock_ms
+                );
+                assert!(budget.soft <= budget.hard);
+                if !budget.emergency {
+                    assert!(
+                        budget.hard <= Duration::from_millis(usable.as_millis() as u64 / 5),
+                        "move {}: sudden-death hard {:?} exceeded 20% of usable {:?}",
+                        mv_idx + 1,
+                        budget.hard,
+                        usable
+                    );
+                }
+
+                let spend_ms = if use_hard {
+                    budget.hard.as_millis() as u64
+                } else {
+                    budget.optimal.as_millis() as u64
+                };
+                assert!(
+                    spend_ms < clock_ms,
+                    "move {}: spend {spend_ms}ms flagged clock {clock_ms}ms",
+                    mv_idx + 1
+                );
+                clock_ms -= spend_ms;
+            }
+            assert!(clock_ms > 0, "flagged after 80 moves (use_hard={use_hard})");
+            if !use_hard {
+                assert!(
+                    clock_ms >= min_end_optimal_ms,
+                    "remaining clock too low after 80 moves: {clock_ms}ms < {min_end_optimal_ms}ms"
+                );
+            }
+        }
+    };
+
+    // 5+0 (300s sudden death) and 1+0 (60s bullet sudden death).
+    simulate_sudden_death(300_000, 25_000);
+    simulate_sudden_death(60_000, 5_000);
+
+    // 3+2 (180s + 2s increment) for 80 moves under both optimal and hard-limit spend.
+    for use_hard in [false, true] {
+        let mut clock_ms = 180_000u64;
+        let inc_ms = 2_000u64;
+        for mv_idx in 0..80 {
+            let limits = SearchLimits {
+                wtime: Some(Duration::from_millis(clock_ms)),
+                winc: Some(Duration::from_millis(inc_ms)),
+                ..Default::default()
+            };
+            let budget = Searcher::calculate_time_budget_with_overhead(
+                &limits,
+                Color::White,
+                overhead_ms,
+                0,
+            )
+            .expect("budget");
+            let usable = Duration::from_millis(clock_ms.saturating_sub(overhead_ms));
+            assert!(
+                budget.hard <= usable,
+                "3+2 move {}: hard {:?} > usable {:?}",
+                mv_idx + 1,
+                budget.hard,
+                usable
+            );
+            assert!(budget.soft <= budget.hard);
+
+            let spend_ms = if use_hard {
+                budget.hard.as_millis() as u64
+            } else {
+                budget.optimal.as_millis() as u64
+            };
+            // Increment is awarded only AFTER the move completes.
+            assert!(
+                spend_ms < clock_ms,
+                "3+2 move {}: spend {spend_ms}ms flagged clock {clock_ms}ms",
+                mv_idx + 1
+            );
+            clock_ms = clock_ms - spend_ms + inc_ms;
+        }
+        assert!(clock_ms > 2_000, "3+2 clock degraded too far: {clock_ms}ms");
+    }
+
+    // 40/5m tournament control (two repeating 40-move periods of 300s each = 80 moves).
+    for use_hard in [false, true] {
+        let mut clock_ms = 300_000u64;
+        for mv_idx in 0..80u32 {
+            let mtg = 40 - (mv_idx % 40);
+            let limits = SearchLimits {
+                btime: Some(Duration::from_millis(clock_ms)),
+                movestogo: Some(mtg),
+                ..Default::default()
+            };
+            let budget = Searcher::calculate_time_budget_with_overhead(
+                &limits,
+                Color::Black,
+                overhead_ms,
+                0,
+            )
+            .expect("budget");
+            let usable = Duration::from_millis(clock_ms.saturating_sub(overhead_ms));
+            assert!(
+                budget.hard <= usable,
+                "40/5m move {}: hard {:?} > usable {:?}",
+                mv_idx + 1,
+                budget.hard,
+                usable
+            );
+            let spend_ms = if use_hard {
+                budget.hard.as_millis() as u64
+            } else {
+                budget.optimal.as_millis() as u64
+            };
+            assert!(
+                spend_ms < clock_ms,
+                "40/5m move {} (mtg={mtg}): spend {spend_ms}ms flagged clock {clock_ms}ms",
+                mv_idx + 1
+            );
+            clock_ms -= spend_ms;
+            if mtg == 1 {
+                clock_ms += 300_000;
+            }
+        }
+        assert!(clock_ms > 0);
+    }
+}
+
+#[test]
+fn time_budget_emergency_low_clock_and_overhead_clamping() {
+    let mut s = Searcher::with_hash_mb(1);
+    assert_eq!(s.move_overhead_ms(), DEFAULT_MOVE_OVERHEAD_MS);
+    s.set_move_overhead_ms(99_999);
+    assert_eq!(s.move_overhead_ms(), MAX_MOVE_OVERHEAD_MS);
+    s.set_move_overhead_ms(0);
+    assert_eq!(s.move_overhead_ms(), MIN_MOVE_OVERHEAD_MS);
+    s.set_move_overhead_ms(DEFAULT_MOVE_OVERHEAD_MS);
+
+    // Emergency cases: wtime <= overhead + 20ms (including wtime = 20ms, 1ms, 0ms).
+    for wtime_ms in [0u64, 1, 20, 100, 115, 120] {
+        let limits = SearchLimits {
+            wtime: Some(Duration::from_millis(wtime_ms)),
+            ..Default::default()
+        };
+        let budget = s
+            .calculate_time_budget(&limits, Color::White)
+            .expect("budget");
+        let usable = Duration::from_millis(wtime_ms.saturating_sub(DEFAULT_MOVE_OVERHEAD_MS));
+        assert!(
+            budget.emergency,
+            "expected emergency mode for wtime={wtime_ms}ms (usable={usable:?})"
+        );
+        assert_eq!(budget.soft, Duration::ZERO);
+        assert!(
+            budget.hard <= usable,
+            "emergency hard {:?} > usable {:?} for wtime={wtime_ms}ms",
+            budget.hard,
+            usable
+        );
+    }
+
+    // Real wall-clock emergency search (single and multithreaded) completes depth 1 immediately.
+    let pos = Chess::default();
+    for threads in [1, 2] {
+        let mut searcher = Searcher::with_hash_mb(1);
+        searcher.set_threads(threads);
+        let t0 = std::time::Instant::now();
+        let res = searcher.search_simple(
+            &pos,
+            &SearchLimits {
+                wtime: Some(Duration::from_millis(20)),
+                ..Default::default()
+            },
+        );
+        let elapsed = t0.elapsed();
+        assert_legal(&pos, &res.best_move.expect("emergency move"));
+        assert_eq!(
+            res.depth, 1,
+            "emergency search must complete depth 1 and stop immediately (threads={threads})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "emergency wtime=20ms took too long: {elapsed:?} (threads={threads})"
+        );
+    }
+}
+
+#[test]
+fn search_respects_wtime_and_movetime_wall_clock() {
+    let pos = Chess::default();
+
+    // movetime wall-clock check (1 and 2 threads).
+    for threads in [1, 2] {
+        let mut s = Searcher::with_hash_mb(1);
+        s.set_threads(threads);
+        let t0 = std::time::Instant::now();
+        let res = s.search_simple(
+            &pos,
+            &SearchLimits {
+                movetime: Some(Duration::from_millis(80)),
+                ..Default::default()
+            },
+        );
+        let elapsed = t0.elapsed();
+        assert_legal(&pos, &res.best_move.expect("movetime move"));
+        assert!(res.depth >= 1);
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "movetime=80ms overshot excessively: {elapsed:?} (threads={threads})"
+        );
+    }
+
+    // Tight wtime wall-clock check with Lazy SMP (2 threads): must finish well below usable clock.
+    let mut s = Searcher::with_hash_mb(1);
+    s.set_threads(2);
+    s.set_move_overhead_ms(100);
+    let t0 = std::time::Instant::now();
+    let res = s.search_simple(
+        &pos,
+        &SearchLimits {
+            wtime: Some(Duration::from_millis(1_000)),
+            ..Default::default()
+        },
+    );
+    let elapsed = t0.elapsed();
+    assert_legal(&pos, &res.best_move.expect("wtime move"));
+    assert!(res.depth >= 1);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "wtime=1000ms (hard_limit<=180ms) overshot excessively: {elapsed:?}"
     );
 }

@@ -11,6 +11,9 @@ pub const MATE_SCORE: i32 = 29_000;
 pub const MAX_THREADS: usize = 256;
 pub const MAX_MULTI_PV: usize = 256;
 pub const MAX_RANDOMNESS: u32 = 1000;
+pub const DEFAULT_MOVE_OVERHEAD_MS: u64 = 100;
+pub const MIN_MOVE_OVERHEAD_MS: u64 = 0;
+pub const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
 
 pub(super) const INFINITY: i32 = 30_000;
 pub(super) const MATE_THRESHOLD: i32 = MATE_SCORE - MAX_PLY as i32;
