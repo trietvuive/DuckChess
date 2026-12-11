@@ -2,7 +2,7 @@
 //!
 //! Provides vectorized implementations for:
 //! - Fused feature accumulation into a hidden-layer accumulator
-//! - Elementwise `i16` vector add/sub (incremental accumulator updates)
+//! - Elementwise `i16` vector add/sub and fused copy-update kernels (incremental accumulator updates)
 //! - Overflow-free `SCReLU` dot product (`i64` accumulation)
 //!
 //! Automatically selects the best available instruction set:
@@ -96,6 +96,112 @@ pub fn vec_sub_i16(dst: &mut [i16], src: &[i16]) {
     scalar::vec_sub(dst, src);
 }
 
+/// Fused single-pass `dst[i] = src[i] - sub[i] + add[i]` (wrapping `i16`).
+///
+/// Used for incremental updates on quiet moves and non-capture promotions.
+///
+/// # Panics
+/// Panics if any slice length differs from `dst.len()`.
+#[inline]
+pub fn copy_sub_add_i16(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+    assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), sub.len());
+    assert_eq!(dst.len(), add.len());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified above and all slice lengths asserted equal.
+            unsafe { avx2::copy_sub_add(dst, src, sub, add) };
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and all slice lengths asserted equal.
+        unsafe { neon::copy_sub_add(dst, src, sub, add) };
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::copy_sub_add(dst, src, sub, add);
+}
+
+/// Fused single-pass `dst[i] = src[i] - sub1[i] - sub2[i] + add[i]` (wrapping `i16`).
+///
+/// Used for incremental updates on captures, capture-promotions, and en passant.
+///
+/// # Panics
+/// Panics if any slice length differs from `dst.len()`.
+#[inline]
+pub fn copy_sub_sub_add_i16(dst: &mut [i16], src: &[i16], sub1: &[i16], sub2: &[i16], add: &[i16]) {
+    assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), sub1.len());
+    assert_eq!(dst.len(), sub2.len());
+    assert_eq!(dst.len(), add.len());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified above and all slice lengths asserted equal.
+            unsafe { avx2::copy_sub_sub_add(dst, src, sub1, sub2, add) };
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and all slice lengths asserted equal.
+        unsafe { neon::copy_sub_sub_add(dst, src, sub1, sub2, add) };
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::copy_sub_sub_add(dst, src, sub1, sub2, add);
+}
+
+/// Fused single-pass `dst[i] = src[i] - sub1[i] - sub2[i] + add1[i] + add2[i]` (wrapping `i16`).
+///
+/// Used for incremental updates on castling moves.
+///
+/// # Panics
+/// Panics if any slice length differs from `dst.len()`.
+#[inline]
+pub fn copy_sub_sub_add_add_i16(
+    dst: &mut [i16],
+    src: &[i16],
+    sub1: &[i16],
+    sub2: &[i16],
+    add1: &[i16],
+    add2: &[i16],
+) {
+    assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), sub1.len());
+    assert_eq!(dst.len(), sub2.len());
+    assert_eq!(dst.len(), add1.len());
+    assert_eq!(dst.len(), add2.len());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified above and all slice lengths asserted equal.
+            unsafe { avx2::copy_sub_sub_add_add(dst, src, sub1, sub2, add1, add2) };
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and all slice lengths asserted equal.
+        unsafe { neon::copy_sub_sub_add_add(dst, src, sub1, sub2, add1, add2) };
+        return;
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    scalar::copy_sub_sub_add_add(dst, src, sub1, sub2, add1, add2);
+}
+
 /// `SCReLU` dot product: `sum(clamp(acc[i], 0, QA)^2 * weights[i])` in `i64`.
 ///
 /// The result is at scale `QA^2 * QB`.
@@ -153,6 +259,53 @@ mod scalar {
         }
     }
 
+    pub fn copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+        let len = dst.len();
+        let src = &src[..len];
+        let sub = &sub[..len];
+        let add = &add[..len];
+        for i in 0..len {
+            dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+        }
+    }
+
+    pub fn copy_sub_sub_add(dst: &mut [i16], src: &[i16], sub1: &[i16], sub2: &[i16], add: &[i16]) {
+        let len = dst.len();
+        let src = &src[..len];
+        let sub1 = &sub1[..len];
+        let sub2 = &sub2[..len];
+        let add = &add[..len];
+        for i in 0..len {
+            dst[i] = src[i]
+                .wrapping_sub(sub1[i])
+                .wrapping_sub(sub2[i])
+                .wrapping_add(add[i]);
+        }
+    }
+
+    pub fn copy_sub_sub_add_add(
+        dst: &mut [i16],
+        src: &[i16],
+        sub1: &[i16],
+        sub2: &[i16],
+        add1: &[i16],
+        add2: &[i16],
+    ) {
+        let len = dst.len();
+        let src = &src[..len];
+        let sub1 = &sub1[..len];
+        let sub2 = &sub2[..len];
+        let add1 = &add1[..len];
+        let add2 = &add2[..len];
+        for i in 0..len {
+            dst[i] = src[i]
+                .wrapping_sub(sub1[i])
+                .wrapping_sub(sub2[i])
+                .wrapping_add(add1[i])
+                .wrapping_add(add2[i]);
+        }
+    }
+
     pub fn screlu_dot(acc: &[i16], weights: &[i16]) -> i64 {
         let mut sum = 0i64;
         for (&a, &w) in acc.iter().zip(weights) {
@@ -167,10 +320,10 @@ mod scalar {
 mod avx2 {
     use std::arch::x86_64::{
         __m256i, _mm_add_epi64, _mm_cvtsi128_si64, _mm_unpackhi_epi64, _mm256_add_epi16,
-        _mm256_add_epi64, _mm256_castsi256_si128, _mm256_cvtepi16_epi32, _mm256_extracti128_si256,
-        _mm256_loadu_si256, _mm256_max_epi16, _mm256_min_epi16, _mm256_mul_epi32,
-        _mm256_mullo_epi32, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_srli_epi64,
-        _mm256_storeu_si256, _mm256_sub_epi16,
+        _mm256_add_epi64, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_max_epi16, _mm256_min_epi16, _mm256_mul_epi32, _mm256_mullo_epi16,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm256_srai_epi16, _mm256_srli_epi64,
+        _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
     };
 
     use super::{HIDDEN_SIZE, QA};
@@ -277,11 +430,296 @@ mod avx2 {
         }
     }
 
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+        let len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = src.as_ptr();
+        let sub_ptr = sub.as_ptr();
+        let add_ptr = add.as_ptr();
+        let mut i = 0;
+
+        while i + 64 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 64 <= len.
+            unsafe {
+                let v0 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_loadu_si256(src_ptr.add(i).cast()),
+                        _mm256_loadu_si256(sub_ptr.add(i).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i).cast()),
+                );
+                let v1 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_loadu_si256(src_ptr.add(i + 16).cast()),
+                        _mm256_loadu_si256(sub_ptr.add(i + 16).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i + 16).cast()),
+                );
+                let v2 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_loadu_si256(src_ptr.add(i + 32).cast()),
+                        _mm256_loadu_si256(sub_ptr.add(i + 32).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i + 32).cast()),
+                );
+                let v3 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_loadu_si256(src_ptr.add(i + 48).cast()),
+                        _mm256_loadu_si256(sub_ptr.add(i + 48).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i + 48).cast()),
+                );
+                _mm256_storeu_si256(dst_ptr.add(i).cast(), v0);
+                _mm256_storeu_si256(dst_ptr.add(i + 16).cast(), v1);
+                _mm256_storeu_si256(dst_ptr.add(i + 32).cast(), v2);
+                _mm256_storeu_si256(dst_ptr.add(i + 48).cast(), v3);
+            }
+            i += 64;
+        }
+        while i + 16 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 16 <= len.
+            unsafe {
+                let v = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_loadu_si256(src_ptr.add(i).cast()),
+                        _mm256_loadu_si256(sub_ptr.add(i).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i).cast()),
+                );
+                _mm256_storeu_si256(dst_ptr.add(i).cast(), v);
+            }
+            i += 16;
+        }
+        while i < len {
+            // SAFETY: caller ensures all slice lengths == len and i < len.
+            unsafe {
+                *dst.get_unchecked_mut(i) = (*src.get_unchecked(i))
+                    .wrapping_sub(*sub.get_unchecked(i))
+                    .wrapping_add(*add.get_unchecked(i));
+            }
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn copy_sub_sub_add(
+        dst: &mut [i16],
+        src: &[i16],
+        sub1: &[i16],
+        sub2: &[i16],
+        add: &[i16],
+    ) {
+        let len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = src.as_ptr();
+        let sub1_ptr = sub1.as_ptr();
+        let sub2_ptr = sub2.as_ptr();
+        let add_ptr = add.as_ptr();
+        let mut i = 0;
+
+        while i + 64 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 64 <= len.
+            unsafe {
+                let v0 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_loadu_si256(src_ptr.add(i).cast()),
+                            _mm256_loadu_si256(sub1_ptr.add(i).cast()),
+                        ),
+                        _mm256_loadu_si256(sub2_ptr.add(i).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i).cast()),
+                );
+                let v1 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_loadu_si256(src_ptr.add(i + 16).cast()),
+                            _mm256_loadu_si256(sub1_ptr.add(i + 16).cast()),
+                        ),
+                        _mm256_loadu_si256(sub2_ptr.add(i + 16).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i + 16).cast()),
+                );
+                let v2 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_loadu_si256(src_ptr.add(i + 32).cast()),
+                            _mm256_loadu_si256(sub1_ptr.add(i + 32).cast()),
+                        ),
+                        _mm256_loadu_si256(sub2_ptr.add(i + 32).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i + 32).cast()),
+                );
+                let v3 = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_loadu_si256(src_ptr.add(i + 48).cast()),
+                            _mm256_loadu_si256(sub1_ptr.add(i + 48).cast()),
+                        ),
+                        _mm256_loadu_si256(sub2_ptr.add(i + 48).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i + 48).cast()),
+                );
+                _mm256_storeu_si256(dst_ptr.add(i).cast(), v0);
+                _mm256_storeu_si256(dst_ptr.add(i + 16).cast(), v1);
+                _mm256_storeu_si256(dst_ptr.add(i + 32).cast(), v2);
+                _mm256_storeu_si256(dst_ptr.add(i + 48).cast(), v3);
+            }
+            i += 64;
+        }
+        while i + 16 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 16 <= len.
+            unsafe {
+                let v = _mm256_add_epi16(
+                    _mm256_sub_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_loadu_si256(src_ptr.add(i).cast()),
+                            _mm256_loadu_si256(sub1_ptr.add(i).cast()),
+                        ),
+                        _mm256_loadu_si256(sub2_ptr.add(i).cast()),
+                    ),
+                    _mm256_loadu_si256(add_ptr.add(i).cast()),
+                );
+                _mm256_storeu_si256(dst_ptr.add(i).cast(), v);
+            }
+            i += 16;
+        }
+        while i < len {
+            // SAFETY: caller ensures all slice lengths == len and i < len.
+            unsafe {
+                *dst.get_unchecked_mut(i) = (*src.get_unchecked(i))
+                    .wrapping_sub(*sub1.get_unchecked(i))
+                    .wrapping_sub(*sub2.get_unchecked(i))
+                    .wrapping_add(*add.get_unchecked(i));
+            }
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn copy_sub_sub_add_add(
+        dst: &mut [i16],
+        src: &[i16],
+        sub1: &[i16],
+        sub2: &[i16],
+        add1: &[i16],
+        add2: &[i16],
+    ) {
+        let len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = src.as_ptr();
+        let sub1_ptr = sub1.as_ptr();
+        let sub2_ptr = sub2.as_ptr();
+        let add1_ptr = add1.as_ptr();
+        let add2_ptr = add2.as_ptr();
+        let mut i = 0;
+
+        while i + 64 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 64 <= len.
+            unsafe {
+                let v0 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_sub_epi16(
+                                _mm256_loadu_si256(src_ptr.add(i).cast()),
+                                _mm256_loadu_si256(sub1_ptr.add(i).cast()),
+                            ),
+                            _mm256_loadu_si256(sub2_ptr.add(i).cast()),
+                        ),
+                        _mm256_loadu_si256(add1_ptr.add(i).cast()),
+                    ),
+                    _mm256_loadu_si256(add2_ptr.add(i).cast()),
+                );
+                let v1 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_sub_epi16(
+                                _mm256_loadu_si256(src_ptr.add(i + 16).cast()),
+                                _mm256_loadu_si256(sub1_ptr.add(i + 16).cast()),
+                            ),
+                            _mm256_loadu_si256(sub2_ptr.add(i + 16).cast()),
+                        ),
+                        _mm256_loadu_si256(add1_ptr.add(i + 16).cast()),
+                    ),
+                    _mm256_loadu_si256(add2_ptr.add(i + 16).cast()),
+                );
+                let v2 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_sub_epi16(
+                                _mm256_loadu_si256(src_ptr.add(i + 32).cast()),
+                                _mm256_loadu_si256(sub1_ptr.add(i + 32).cast()),
+                            ),
+                            _mm256_loadu_si256(sub2_ptr.add(i + 32).cast()),
+                        ),
+                        _mm256_loadu_si256(add1_ptr.add(i + 32).cast()),
+                    ),
+                    _mm256_loadu_si256(add2_ptr.add(i + 32).cast()),
+                );
+                let v3 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_sub_epi16(
+                                _mm256_loadu_si256(src_ptr.add(i + 48).cast()),
+                                _mm256_loadu_si256(sub1_ptr.add(i + 48).cast()),
+                            ),
+                            _mm256_loadu_si256(sub2_ptr.add(i + 48).cast()),
+                        ),
+                        _mm256_loadu_si256(add1_ptr.add(i + 48).cast()),
+                    ),
+                    _mm256_loadu_si256(add2_ptr.add(i + 48).cast()),
+                );
+                _mm256_storeu_si256(dst_ptr.add(i).cast(), v0);
+                _mm256_storeu_si256(dst_ptr.add(i + 16).cast(), v1);
+                _mm256_storeu_si256(dst_ptr.add(i + 32).cast(), v2);
+                _mm256_storeu_si256(dst_ptr.add(i + 48).cast(), v3);
+            }
+            i += 64;
+        }
+        while i + 16 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 16 <= len.
+            unsafe {
+                let v = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_sub_epi16(
+                            _mm256_sub_epi16(
+                                _mm256_loadu_si256(src_ptr.add(i).cast()),
+                                _mm256_loadu_si256(sub1_ptr.add(i).cast()),
+                            ),
+                            _mm256_loadu_si256(sub2_ptr.add(i).cast()),
+                        ),
+                        _mm256_loadu_si256(add1_ptr.add(i).cast()),
+                    ),
+                    _mm256_loadu_si256(add2_ptr.add(i).cast()),
+                );
+                _mm256_storeu_si256(dst_ptr.add(i).cast(), v);
+            }
+            i += 16;
+        }
+        while i < len {
+            // SAFETY: caller ensures all slice lengths == len and i < len.
+            unsafe {
+                *dst.get_unchecked_mut(i) = (*src.get_unchecked(i))
+                    .wrapping_sub(*sub1.get_unchecked(i))
+                    .wrapping_sub(*sub2.get_unchecked(i))
+                    .wrapping_add(*add1.get_unchecked(i))
+                    .wrapping_add(*add2.get_unchecked(i));
+            }
+            i += 1;
+        }
+    }
+
     /// Overflow-free `SCReLU` dot product accumulating directly into `i64` lanes.
     #[target_feature(enable = "avx2")]
     pub unsafe fn screlu_dot(acc: &[i16], weights: &[i16]) -> i64 {
+        const { assert!(QA >= 0 && (QA as u32) * (QA as u32) <= u16::MAX as u32) };
+
         let len = acc.len();
-        let mut sum = _mm256_setzero_si256();
+        let mut sum0 = _mm256_setzero_si256();
+        let mut sum1 = _mm256_setzero_si256();
+        let mut sum2 = _mm256_setzero_si256();
+        let mut sum3 = _mm256_setzero_si256();
         let zero = _mm256_setzero_si256();
         let qa = _mm256_set1_epi16(QA);
 
@@ -293,27 +731,31 @@ mod avx2 {
                 let w = _mm256_loadu_si256(weights.as_ptr().add(i).cast());
                 let clamped = _mm256_min_epi16(_mm256_max_epi16(a, zero), qa);
 
-                let clamp_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(clamped));
-                let w_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(w));
-                let sq_lo = _mm256_mullo_epi32(clamp_lo, clamp_lo);
-                sum = _mm256_add_epi64(sum, _mm256_mul_epi32(sq_lo, w_lo));
-                sum = _mm256_add_epi64(
-                    sum,
+                // clamped is in [0, QA], so clamped^2 fits exactly in u16 (<= 65025).
+                // Zero-extending sq and sign-extending w in-lane avoids vpmulld and vextracti128.
+                let sq = _mm256_mullo_epi16(clamped, clamped);
+                let w_sign = _mm256_srai_epi16(w, 15);
+
+                let sq_lo = _mm256_unpacklo_epi16(sq, zero);
+                let w_lo = _mm256_unpacklo_epi16(w, w_sign);
+                sum0 = _mm256_add_epi64(sum0, _mm256_mul_epi32(sq_lo, w_lo));
+                sum1 = _mm256_add_epi64(
+                    sum1,
                     _mm256_mul_epi32(_mm256_srli_epi64(sq_lo, 32), _mm256_srli_epi64(w_lo, 32)),
                 );
 
-                let clamp_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(clamped, 1));
-                let w_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(w, 1));
-                let sq_hi = _mm256_mullo_epi32(clamp_hi, clamp_hi);
-                sum = _mm256_add_epi64(sum, _mm256_mul_epi32(sq_hi, w_hi));
-                sum = _mm256_add_epi64(
-                    sum,
+                let sq_hi = _mm256_unpackhi_epi16(sq, zero);
+                let w_hi = _mm256_unpackhi_epi16(w, w_sign);
+                sum2 = _mm256_add_epi64(sum2, _mm256_mul_epi32(sq_hi, w_hi));
+                sum3 = _mm256_add_epi64(
+                    sum3,
                     _mm256_mul_epi32(_mm256_srli_epi64(sq_hi, 32), _mm256_srli_epi64(w_hi, 32)),
                 );
             }
             i += 16;
         }
 
+        let sum = _mm256_add_epi64(_mm256_add_epi64(sum0, sum1), _mm256_add_epi64(sum2, sum3));
         let mut result = hsum_epi64(sum);
 
         while i < len {
@@ -441,6 +883,262 @@ mod neon {
             unsafe {
                 let d = dst.get_unchecked_mut(i);
                 *d = d.wrapping_sub(*src.get_unchecked(i));
+            }
+            i += 1;
+        }
+    }
+
+    pub unsafe fn copy_sub_add(dst: &mut [i16], src: &[i16], sub: &[i16], add: &[i16]) {
+        let len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = src.as_ptr();
+        let sub_ptr = sub.as_ptr();
+        let add_ptr = add.as_ptr();
+        let mut i = 0;
+
+        while i + 32 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 32 <= len.
+            unsafe {
+                let v0 = vaddq_s16(
+                    vsubq_s16(vld1q_s16(src_ptr.add(i)), vld1q_s16(sub_ptr.add(i))),
+                    vld1q_s16(add_ptr.add(i)),
+                );
+                let v1 = vaddq_s16(
+                    vsubq_s16(vld1q_s16(src_ptr.add(i + 8)), vld1q_s16(sub_ptr.add(i + 8))),
+                    vld1q_s16(add_ptr.add(i + 8)),
+                );
+                let v2 = vaddq_s16(
+                    vsubq_s16(
+                        vld1q_s16(src_ptr.add(i + 16)),
+                        vld1q_s16(sub_ptr.add(i + 16)),
+                    ),
+                    vld1q_s16(add_ptr.add(i + 16)),
+                );
+                let v3 = vaddq_s16(
+                    vsubq_s16(
+                        vld1q_s16(src_ptr.add(i + 24)),
+                        vld1q_s16(sub_ptr.add(i + 24)),
+                    ),
+                    vld1q_s16(add_ptr.add(i + 24)),
+                );
+                vst1q_s16(dst_ptr.add(i), v0);
+                vst1q_s16(dst_ptr.add(i + 8), v1);
+                vst1q_s16(dst_ptr.add(i + 16), v2);
+                vst1q_s16(dst_ptr.add(i + 24), v3);
+            }
+            i += 32;
+        }
+        while i + 8 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 8 <= len.
+            unsafe {
+                let v = vaddq_s16(
+                    vsubq_s16(vld1q_s16(src_ptr.add(i)), vld1q_s16(sub_ptr.add(i))),
+                    vld1q_s16(add_ptr.add(i)),
+                );
+                vst1q_s16(dst_ptr.add(i), v);
+            }
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: caller ensures all slice lengths == len and i < len.
+            unsafe {
+                *dst.get_unchecked_mut(i) = (*src.get_unchecked(i))
+                    .wrapping_sub(*sub.get_unchecked(i))
+                    .wrapping_add(*add.get_unchecked(i));
+            }
+            i += 1;
+        }
+    }
+
+    pub unsafe fn copy_sub_sub_add(
+        dst: &mut [i16],
+        src: &[i16],
+        sub1: &[i16],
+        sub2: &[i16],
+        add: &[i16],
+    ) {
+        let len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = src.as_ptr();
+        let sub1_ptr = sub1.as_ptr();
+        let sub2_ptr = sub2.as_ptr();
+        let add_ptr = add.as_ptr();
+        let mut i = 0;
+
+        while i + 32 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 32 <= len.
+            unsafe {
+                let v0 = vaddq_s16(
+                    vsubq_s16(
+                        vsubq_s16(vld1q_s16(src_ptr.add(i)), vld1q_s16(sub1_ptr.add(i))),
+                        vld1q_s16(sub2_ptr.add(i)),
+                    ),
+                    vld1q_s16(add_ptr.add(i)),
+                );
+                let v1 = vaddq_s16(
+                    vsubq_s16(
+                        vsubq_s16(
+                            vld1q_s16(src_ptr.add(i + 8)),
+                            vld1q_s16(sub1_ptr.add(i + 8)),
+                        ),
+                        vld1q_s16(sub2_ptr.add(i + 8)),
+                    ),
+                    vld1q_s16(add_ptr.add(i + 8)),
+                );
+                let v2 = vaddq_s16(
+                    vsubq_s16(
+                        vsubq_s16(
+                            vld1q_s16(src_ptr.add(i + 16)),
+                            vld1q_s16(sub1_ptr.add(i + 16)),
+                        ),
+                        vld1q_s16(sub2_ptr.add(i + 16)),
+                    ),
+                    vld1q_s16(add_ptr.add(i + 16)),
+                );
+                let v3 = vaddq_s16(
+                    vsubq_s16(
+                        vsubq_s16(
+                            vld1q_s16(src_ptr.add(i + 24)),
+                            vld1q_s16(sub1_ptr.add(i + 24)),
+                        ),
+                        vld1q_s16(sub2_ptr.add(i + 24)),
+                    ),
+                    vld1q_s16(add_ptr.add(i + 24)),
+                );
+                vst1q_s16(dst_ptr.add(i), v0);
+                vst1q_s16(dst_ptr.add(i + 8), v1);
+                vst1q_s16(dst_ptr.add(i + 16), v2);
+                vst1q_s16(dst_ptr.add(i + 24), v3);
+            }
+            i += 32;
+        }
+        while i + 8 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 8 <= len.
+            unsafe {
+                let v = vaddq_s16(
+                    vsubq_s16(
+                        vsubq_s16(vld1q_s16(src_ptr.add(i)), vld1q_s16(sub1_ptr.add(i))),
+                        vld1q_s16(sub2_ptr.add(i)),
+                    ),
+                    vld1q_s16(add_ptr.add(i)),
+                );
+                vst1q_s16(dst_ptr.add(i), v);
+            }
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: caller ensures all slice lengths == len and i < len.
+            unsafe {
+                *dst.get_unchecked_mut(i) = (*src.get_unchecked(i))
+                    .wrapping_sub(*sub1.get_unchecked(i))
+                    .wrapping_sub(*sub2.get_unchecked(i))
+                    .wrapping_add(*add.get_unchecked(i));
+            }
+            i += 1;
+        }
+    }
+
+    pub unsafe fn copy_sub_sub_add_add(
+        dst: &mut [i16],
+        src: &[i16],
+        sub1: &[i16],
+        sub2: &[i16],
+        add1: &[i16],
+        add2: &[i16],
+    ) {
+        let len = dst.len();
+        let dst_ptr = dst.as_mut_ptr();
+        let src_ptr = src.as_ptr();
+        let sub1_ptr = sub1.as_ptr();
+        let sub2_ptr = sub2.as_ptr();
+        let add1_ptr = add1.as_ptr();
+        let add2_ptr = add2.as_ptr();
+        let mut i = 0;
+
+        while i + 32 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 32 <= len.
+            unsafe {
+                let v0 = vaddq_s16(
+                    vaddq_s16(
+                        vsubq_s16(
+                            vsubq_s16(vld1q_s16(src_ptr.add(i)), vld1q_s16(sub1_ptr.add(i))),
+                            vld1q_s16(sub2_ptr.add(i)),
+                        ),
+                        vld1q_s16(add1_ptr.add(i)),
+                    ),
+                    vld1q_s16(add2_ptr.add(i)),
+                );
+                let v1 = vaddq_s16(
+                    vaddq_s16(
+                        vsubq_s16(
+                            vsubq_s16(
+                                vld1q_s16(src_ptr.add(i + 8)),
+                                vld1q_s16(sub1_ptr.add(i + 8)),
+                            ),
+                            vld1q_s16(sub2_ptr.add(i + 8)),
+                        ),
+                        vld1q_s16(add1_ptr.add(i + 8)),
+                    ),
+                    vld1q_s16(add2_ptr.add(i + 8)),
+                );
+                let v2 = vaddq_s16(
+                    vaddq_s16(
+                        vsubq_s16(
+                            vsubq_s16(
+                                vld1q_s16(src_ptr.add(i + 16)),
+                                vld1q_s16(sub1_ptr.add(i + 16)),
+                            ),
+                            vld1q_s16(sub2_ptr.add(i + 16)),
+                        ),
+                        vld1q_s16(add1_ptr.add(i + 16)),
+                    ),
+                    vld1q_s16(add2_ptr.add(i + 16)),
+                );
+                let v3 = vaddq_s16(
+                    vaddq_s16(
+                        vsubq_s16(
+                            vsubq_s16(
+                                vld1q_s16(src_ptr.add(i + 24)),
+                                vld1q_s16(sub1_ptr.add(i + 24)),
+                            ),
+                            vld1q_s16(sub2_ptr.add(i + 24)),
+                        ),
+                        vld1q_s16(add1_ptr.add(i + 24)),
+                    ),
+                    vld1q_s16(add2_ptr.add(i + 24)),
+                );
+                vst1q_s16(dst_ptr.add(i), v0);
+                vst1q_s16(dst_ptr.add(i + 8), v1);
+                vst1q_s16(dst_ptr.add(i + 16), v2);
+                vst1q_s16(dst_ptr.add(i + 24), v3);
+            }
+            i += 32;
+        }
+        while i + 8 <= len {
+            // SAFETY: caller ensures all slice lengths == len and i + 8 <= len.
+            unsafe {
+                let v = vaddq_s16(
+                    vaddq_s16(
+                        vsubq_s16(
+                            vsubq_s16(vld1q_s16(src_ptr.add(i)), vld1q_s16(sub1_ptr.add(i))),
+                            vld1q_s16(sub2_ptr.add(i)),
+                        ),
+                        vld1q_s16(add1_ptr.add(i)),
+                    ),
+                    vld1q_s16(add2_ptr.add(i)),
+                );
+                vst1q_s16(dst_ptr.add(i), v);
+            }
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: caller ensures all slice lengths == len and i < len.
+            unsafe {
+                *dst.get_unchecked_mut(i) = (*src.get_unchecked(i))
+                    .wrapping_sub(*sub1.get_unchecked(i))
+                    .wrapping_sub(*sub2.get_unchecked(i))
+                    .wrapping_add(*add1.get_unchecked(i))
+                    .wrapping_add(*add2.get_unchecked(i));
             }
             i += 1;
         }
@@ -602,5 +1300,96 @@ mod tests {
         let acc = [0i16; 16];
         let weights = [0i16; 8];
         let _ = screlu_dot(&acc, &weights);
+    }
+
+    #[test]
+    fn fused_copy_kernels_match_scalar_across_lengths_and_wrapping() {
+        let make_vec = |len: usize, mul: i32, bias: i32| -> Vec<i16> {
+            (0..len)
+                .map(|i| {
+                    if i.is_multiple_of(13) {
+                        i16::MAX - (i as i16 % 7)
+                    } else if i.is_multiple_of(17) {
+                        i16::MIN + (i as i16 % 7)
+                    } else {
+                        ((i as i32 * mul) - bias) as i16
+                    }
+                })
+                .collect()
+        };
+
+        for len in [
+            0,
+            1,
+            7,
+            8,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            127,
+            128,
+            HIDDEN_SIZE,
+            259,
+        ] {
+            let src = make_vec(len, 37, 500);
+            let sub1 = make_vec(len, 19, 200);
+            let sub2 = make_vec(len, 53, 900);
+            let add1 = make_vec(len, 29, 300);
+            let add2 = make_vec(len, 61, 1100);
+
+            let mut simd_dst = vec![0i16; len];
+            let mut scalar_dst = vec![0i16; len];
+
+            copy_sub_add_i16(&mut simd_dst, &src, &sub1, &add1);
+            scalar::copy_sub_add(&mut scalar_dst, &src, &sub1, &add1);
+            assert_eq!(simd_dst, scalar_dst, "copy_sub_add mismatch for len={len}");
+
+            copy_sub_sub_add_i16(&mut simd_dst, &src, &sub1, &sub2, &add1);
+            scalar::copy_sub_sub_add(&mut scalar_dst, &src, &sub1, &sub2, &add1);
+            assert_eq!(
+                simd_dst, scalar_dst,
+                "copy_sub_sub_add mismatch for len={len}",
+            );
+
+            copy_sub_sub_add_add_i16(&mut simd_dst, &src, &sub1, &sub2, &add1, &add2);
+            scalar::copy_sub_sub_add_add(&mut scalar_dst, &src, &sub1, &sub2, &add1, &add2);
+            assert_eq!(
+                simd_dst, scalar_dst,
+                "copy_sub_sub_add_add mismatch for len={len}",
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn copy_sub_add_panics_on_mismatched_lengths() {
+        let mut dst = [0i16; 16];
+        let ok = [0i16; 16];
+        let bad = [0i16; 8];
+        copy_sub_add_i16(&mut dst, &ok, &bad, &ok);
+    }
+
+    #[test]
+    #[should_panic]
+    fn copy_sub_sub_add_panics_on_mismatched_lengths() {
+        let mut dst = [0i16; 16];
+        let ok = [0i16; 16];
+        let bad = [0i16; 8];
+        copy_sub_sub_add_i16(&mut dst, &ok, &ok, &bad, &ok);
+    }
+
+    #[test]
+    #[should_panic]
+    fn copy_sub_sub_add_add_panics_on_mismatched_lengths() {
+        let mut dst = [0i16; 16];
+        let ok = [0i16; 16];
+        let bad = [0i16; 8];
+        copy_sub_sub_add_add_i16(&mut dst, &ok, &ok, &ok, &ok, &bad);
     }
 }

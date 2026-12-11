@@ -20,7 +20,9 @@ mod simd;
 
 use std::sync::LazyLock;
 
-use shakmaty::{Chess, Color, Position, Role, Square};
+use shakmaty::{CastlingSide, Chess, Color, Move, Position, Role, Square};
+
+use super::MAX_EVAL;
 
 /// Number of `Chess768` input features (`64 squares x 6 piece types x 2 colors`).
 pub const INPUT_SIZE: usize = 768;
@@ -234,4 +236,487 @@ impl Default for Accumulator {
 #[must_use]
 pub fn evaluate(pos: &Chess) -> i32 {
     Accumulator::from_position(pos).evaluate(pos.turn())
+}
+
+/// Number of plies cached incrementally in [`AccumulatorStack`].
+///
+/// Plies beyond this capacity safely fall back to full-refresh evaluation
+/// without panicking or corrupting cached ancestors.
+const STACK_CAPACITY: usize = 256;
+
+/// Precomputed `Chess768` feature-index delta for a single move transition.
+#[derive(Clone, Copy, Debug, Default)]
+enum MoveDelta {
+    /// No board change (root or null move).
+    #[default]
+    None,
+    /// Quiet move or non-capture promotion: 1 feature removed, 1 added.
+    SubAdd {
+        w_sub: u16,
+        w_add: u16,
+        b_sub: u16,
+        b_add: u16,
+    },
+    /// Capture, capture-promotion, or en passant: 2 features removed, 1 added.
+    SubSubAdd {
+        w_sub1: u16,
+        w_sub2: u16,
+        w_add: u16,
+        b_sub1: u16,
+        b_sub2: u16,
+        b_add: u16,
+    },
+    /// Castling: 2 features removed (king + rook), 2 added (castled king + rook).
+    SubSubAddAdd {
+        w_sub1: u16,
+        w_sub2: u16,
+        w_add1: u16,
+        w_add2: u16,
+        b_sub1: u16,
+        b_sub2: u16,
+        b_add1: u16,
+        b_add2: u16,
+    },
+    /// Piece placement (`Move::Put`): 1 feature added.
+    Add { w_add: u16, b_add: u16 },
+}
+
+/// Compact per-ply metadata kept separate from `1 KiB` accumulators so push/pop
+/// traffic on un-evaluated cut-nodes stays hot in L1 cache.
+#[derive(Clone, Copy, Debug, Default)]
+struct PlyMeta {
+    /// Index into `AccumulatorStack::accs` holding (or destined to hold) this ply.
+    acc_idx: u16,
+    /// Whether `accs[acc_idx]` still needs to be materialized from its parent ply.
+    dirty: bool,
+    /// Incremental feature delta from ply `p - 1` to ply `p`.
+    delta: MoveDelta,
+}
+
+#[inline]
+fn compute_delta(color: Color, mv: &Move) -> MoveDelta {
+    match *mv {
+        Move::Normal {
+            role,
+            from,
+            capture,
+            to,
+            promotion,
+        } => {
+            let new_role = promotion.unwrap_or(role);
+            let w_sub1 = feature_index(role, color, from, Color::White) as u16;
+            let b_sub1 = feature_index(role, color, from, Color::Black) as u16;
+            let w_add = feature_index(new_role, color, to, Color::White) as u16;
+            let b_add = feature_index(new_role, color, to, Color::Black) as u16;
+
+            if let Some(cap_role) = capture {
+                let w_sub2 = feature_index(cap_role, !color, to, Color::White) as u16;
+                let b_sub2 = feature_index(cap_role, !color, to, Color::Black) as u16;
+                MoveDelta::SubSubAdd {
+                    w_sub1,
+                    w_sub2,
+                    w_add,
+                    b_sub1,
+                    b_sub2,
+                    b_add,
+                }
+            } else {
+                MoveDelta::SubAdd {
+                    w_sub: w_sub1,
+                    w_add,
+                    b_sub: b_sub1,
+                    b_add,
+                }
+            }
+        }
+        Move::EnPassant { from, to } => {
+            let cap_sq = Square::from_coords(to.file(), from.rank());
+            MoveDelta::SubSubAdd {
+                w_sub1: feature_index(Role::Pawn, color, from, Color::White) as u16,
+                w_sub2: feature_index(Role::Pawn, !color, cap_sq, Color::White) as u16,
+                w_add: feature_index(Role::Pawn, color, to, Color::White) as u16,
+                b_sub1: feature_index(Role::Pawn, color, from, Color::Black) as u16,
+                b_sub2: feature_index(Role::Pawn, !color, cap_sq, Color::Black) as u16,
+                b_add: feature_index(Role::Pawn, color, to, Color::Black) as u16,
+            }
+        }
+        Move::Castle { king, rook } => {
+            let side = CastlingSide::from_queen_side(rook < king);
+            let king_to = Square::from_coords(side.king_to_file(), king.rank());
+            let rook_to = Square::from_coords(side.rook_to_file(), rook.rank());
+            MoveDelta::SubSubAddAdd {
+                w_sub1: feature_index(Role::King, color, king, Color::White) as u16,
+                w_sub2: feature_index(Role::Rook, color, rook, Color::White) as u16,
+                w_add1: feature_index(Role::King, color, king_to, Color::White) as u16,
+                w_add2: feature_index(Role::Rook, color, rook_to, Color::White) as u16,
+                b_sub1: feature_index(Role::King, color, king, Color::Black) as u16,
+                b_sub2: feature_index(Role::Rook, color, rook, Color::Black) as u16,
+                b_add1: feature_index(Role::King, color, king_to, Color::Black) as u16,
+                b_add2: feature_index(Role::Rook, color, rook_to, Color::Black) as u16,
+            }
+        }
+        Move::Put { role, to } => MoveDelta::Add {
+            w_add: feature_index(role, color, to, Color::White) as u16,
+            b_add: feature_index(role, color, to, Color::Black) as u16,
+        },
+    }
+}
+
+/// Lazy incremental NNUE accumulator stack for alpha-beta search.
+///
+/// Deferring fused SIMD updates until [`evaluate`](Self::evaluate) is called
+/// ensures beta cut-nodes pay zero SIMD work, while null moves reuse their
+/// parent's accumulator slot via O(1) index indirection with zero copying.
+#[derive(Clone, Debug)]
+pub struct AccumulatorStack {
+    accs: Box<[Accumulator]>,
+    plies: Box<[PlyMeta]>,
+    ply: usize,
+}
+
+impl AccumulatorStack {
+    /// Create a new accumulator stack initialized to `pos` at ply 0.
+    #[must_use]
+    pub fn new(pos: &Chess) -> Self {
+        let mut accs = vec![
+            Accumulator {
+                white: [0; HIDDEN_SIZE],
+                black: [0; HIDDEN_SIZE],
+            };
+            STACK_CAPACITY
+        ]
+        .into_boxed_slice();
+        accs[0].refresh(pos);
+
+        let mut plies = vec![PlyMeta::default(); STACK_CAPACITY].into_boxed_slice();
+        plies[0] = PlyMeta {
+            acc_idx: 0,
+            dirty: false,
+            delta: MoveDelta::None,
+        };
+
+        Self {
+            accs,
+            plies,
+            ply: 0,
+        }
+    }
+
+    /// Reset the stack to ply 0 and refresh the root accumulator for `pos`.
+    pub fn reset(&mut self, pos: &Chess) {
+        self.ply = 0;
+        self.accs[0].refresh(pos);
+        self.plies[0] = PlyMeta {
+            acc_idx: 0,
+            dirty: false,
+            delta: MoveDelta::None,
+        };
+    }
+
+    /// Record a move transition from `prev_pos` lazily (O(1), zero SIMD work).
+    #[inline]
+    pub fn push_move(&mut self, prev_pos: &Chess, mv: &Move) {
+        self.ply += 1;
+        if self.ply < STACK_CAPACITY {
+            self.plies[self.ply] = PlyMeta {
+                acc_idx: self.ply as u16,
+                dirty: true,
+                delta: compute_delta(prev_pos.turn(), mv),
+            };
+        }
+    }
+
+    /// Record a null-move transition in O(1) with zero accumulator copy.
+    #[inline]
+    pub fn push_null(&mut self) {
+        let prev = self.ply;
+        self.ply += 1;
+        if self.ply < STACK_CAPACITY {
+            let parent = self.plies[prev];
+            self.plies[self.ply] = PlyMeta {
+                acc_idx: parent.acc_idx,
+                dirty: parent.dirty,
+                delta: MoveDelta::None,
+            };
+        }
+    }
+
+    /// Undo the most recent [`push_move`](Self::push_move) or [`push_null`](Self::push_null) in O(1).
+    #[inline]
+    pub fn pop(&mut self) {
+        debug_assert!(self.ply > 0, "AccumulatorStack::pop called at root ply");
+        if self.ply > 0 {
+            self.ply -= 1;
+        }
+    }
+
+    /// Evaluate the current position in centipawns from `pos.turn()`, matching
+    /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
+    ///
+    /// Short-circuits insufficient-material draws to `0`, materializes only dirty
+    /// ancestor plies up to the current ply, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
+    #[must_use]
+    #[inline]
+    pub fn evaluate(&mut self, pos: &Chess) -> i32 {
+        if pos.is_insufficient_material() {
+            return 0;
+        }
+        if self.ply >= STACK_CAPACITY {
+            return evaluate(pos).clamp(-MAX_EVAL, MAX_EVAL);
+        }
+        if self.plies[self.ply].dirty {
+            self.materialize();
+        }
+        let acc_idx = usize::from(self.plies[self.ply].acc_idx);
+        self.accs[acc_idx]
+            .evaluate(pos.turn())
+            .clamp(-MAX_EVAL, MAX_EVAL)
+    }
+
+    fn materialize(&mut self) {
+        let cur = self.ply;
+        // Ply 0 is always clean, so first_dirty >= 1.
+        let mut first_dirty = cur;
+        while first_dirty > 0 && self.plies[first_dirty - 1].dirty {
+            first_dirty -= 1;
+        }
+
+        let w = &*WEIGHTS;
+        for p in first_dirty..=cur {
+            let meta = self.plies[p];
+            if !meta.dirty {
+                continue;
+            }
+            match meta.delta {
+                MoveDelta::None => {
+                    // Null move shares its parent's acc_idx, which was just materialized.
+                }
+                MoveDelta::SubAdd {
+                    w_sub,
+                    w_add,
+                    b_sub,
+                    b_add,
+                } => {
+                    let src_idx = usize::from(self.plies[p - 1].acc_idx);
+                    let dst_idx = usize::from(meta.acc_idx);
+                    debug_assert!(src_idx < dst_idx);
+                    let (left, right) = self.accs.split_at_mut(dst_idx);
+                    let src = &left[src_idx];
+                    let dst = &mut right[0];
+                    simd::copy_sub_add_i16(
+                        &mut dst.white,
+                        &src.white,
+                        &w.ft_weights[usize::from(w_sub)],
+                        &w.ft_weights[usize::from(w_add)],
+                    );
+                    simd::copy_sub_add_i16(
+                        &mut dst.black,
+                        &src.black,
+                        &w.ft_weights[usize::from(b_sub)],
+                        &w.ft_weights[usize::from(b_add)],
+                    );
+                }
+                MoveDelta::SubSubAdd {
+                    w_sub1,
+                    w_sub2,
+                    w_add,
+                    b_sub1,
+                    b_sub2,
+                    b_add,
+                } => {
+                    let src_idx = usize::from(self.plies[p - 1].acc_idx);
+                    let dst_idx = usize::from(meta.acc_idx);
+                    debug_assert!(src_idx < dst_idx);
+                    let (left, right) = self.accs.split_at_mut(dst_idx);
+                    let src = &left[src_idx];
+                    let dst = &mut right[0];
+                    simd::copy_sub_sub_add_i16(
+                        &mut dst.white,
+                        &src.white,
+                        &w.ft_weights[usize::from(w_sub1)],
+                        &w.ft_weights[usize::from(w_sub2)],
+                        &w.ft_weights[usize::from(w_add)],
+                    );
+                    simd::copy_sub_sub_add_i16(
+                        &mut dst.black,
+                        &src.black,
+                        &w.ft_weights[usize::from(b_sub1)],
+                        &w.ft_weights[usize::from(b_sub2)],
+                        &w.ft_weights[usize::from(b_add)],
+                    );
+                }
+                MoveDelta::SubSubAddAdd {
+                    w_sub1,
+                    w_sub2,
+                    w_add1,
+                    w_add2,
+                    b_sub1,
+                    b_sub2,
+                    b_add1,
+                    b_add2,
+                } => {
+                    let src_idx = usize::from(self.plies[p - 1].acc_idx);
+                    let dst_idx = usize::from(meta.acc_idx);
+                    debug_assert!(src_idx < dst_idx);
+                    let (left, right) = self.accs.split_at_mut(dst_idx);
+                    let src = &left[src_idx];
+                    let dst = &mut right[0];
+                    simd::copy_sub_sub_add_add_i16(
+                        &mut dst.white,
+                        &src.white,
+                        &w.ft_weights[usize::from(w_sub1)],
+                        &w.ft_weights[usize::from(w_sub2)],
+                        &w.ft_weights[usize::from(w_add1)],
+                        &w.ft_weights[usize::from(w_add2)],
+                    );
+                    simd::copy_sub_sub_add_add_i16(
+                        &mut dst.black,
+                        &src.black,
+                        &w.ft_weights[usize::from(b_sub1)],
+                        &w.ft_weights[usize::from(b_sub2)],
+                        &w.ft_weights[usize::from(b_add1)],
+                        &w.ft_weights[usize::from(b_add2)],
+                    );
+                }
+                MoveDelta::Add { w_add, b_add } => {
+                    let src_idx = usize::from(self.plies[p - 1].acc_idx);
+                    let dst_idx = usize::from(meta.acc_idx);
+                    debug_assert!(src_idx < dst_idx);
+                    let (left, right) = self.accs.split_at_mut(dst_idx);
+                    let src = &left[src_idx];
+                    let dst = &mut right[0];
+                    dst.white = src.white;
+                    dst.black = src.black;
+                    simd::vec_add_i16(&mut dst.white, &w.ft_weights[usize::from(w_add)]);
+                    simd::vec_add_i16(&mut dst.black, &w.ft_weights[usize::from(b_add)]);
+                }
+            }
+            self.plies[p].dirty = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::eval::{EvalKind, Evaluator};
+
+    #[test]
+    fn stack_lazy_dirty_flag_and_null_move_indirection() {
+        let start = Chess::default();
+        let mut stack = AccumulatorStack::new(&start);
+        assert!(!stack.plies[0].dirty);
+        assert_eq!(stack.plies[0].acc_idx, 0);
+
+        let e2e4 = Move::Normal {
+            role: Role::Pawn,
+            from: Square::E2,
+            capture: None,
+            to: Square::E4,
+            promotion: None,
+        };
+        let after_e4 = start.clone().play(&e2e4).unwrap();
+
+        // Pushing a move does not materialize immediately.
+        stack.push_move(&start, &e2e4);
+        assert!(stack.plies[1].dirty);
+        assert_eq!(stack.plies[1].acc_idx, 1);
+
+        // Null move shares parent's acc_idx and inherits dirty flag.
+        stack.push_null();
+        assert_eq!(stack.plies[2].acc_idx, 1);
+        assert!(stack.plies[2].dirty);
+
+        // Evaluating at ply 2 materializes ply 1 and marks both plies clean.
+        let after_null = after_e4.clone().swap_turn().unwrap();
+        let ev = Evaluator::with_backend(EvalKind::Nnue);
+        assert_eq!(stack.evaluate(&after_null), ev.evaluate(&after_null));
+        assert!(!stack.plies[1].dirty);
+        assert!(!stack.plies[2].dirty);
+        assert_eq!(stack.accs[1], Accumulator::from_position(&after_e4));
+
+        // Popping back to ply 1 preserves the materialized accumulator.
+        stack.pop();
+        assert!(!stack.plies[1].dirty);
+        assert_eq!(stack.evaluate(&after_e4), ev.evaluate(&after_e4));
+
+        // Another null move from clean ply 1 is immediately clean and zero-copy.
+        stack.push_null();
+        assert_eq!(stack.plies[2].acc_idx, 1);
+        assert!(!stack.plies[2].dirty);
+        assert_eq!(stack.evaluate(&after_null), ev.evaluate(&after_null));
+
+        stack.pop();
+        stack.pop();
+        assert_eq!(stack.ply, 0);
+        assert_eq!(stack.evaluate(&start), ev.evaluate(&start));
+    }
+
+    #[test]
+    fn stack_overflow_beyond_capacity_falls_back_safely() {
+        let ev = Evaluator::with_backend(EvalKind::Nnue);
+        let mut pos = Chess::default();
+        let mut stack = AccumulatorStack::new(&pos);
+
+        let moves = [
+            Move::Normal {
+                role: Role::Knight,
+                from: Square::G1,
+                capture: None,
+                to: Square::F3,
+                promotion: None,
+            },
+            Move::Normal {
+                role: Role::Knight,
+                from: Square::G8,
+                capture: None,
+                to: Square::F6,
+                promotion: None,
+            },
+            Move::Normal {
+                role: Role::Knight,
+                from: Square::F3,
+                capture: None,
+                to: Square::G1,
+                promotion: None,
+            },
+            Move::Normal {
+                role: Role::Knight,
+                from: Square::F6,
+                capture: None,
+                to: Square::G8,
+                promotion: None,
+            },
+        ];
+
+        let mut positions = vec![pos.clone()];
+        let total_pushes = STACK_CAPACITY + 10;
+        for step in 0..total_pushes {
+            let mv = &moves[step % moves.len()];
+            stack.push_move(&pos, mv);
+            pos = pos.play(mv).unwrap();
+            positions.push(pos.clone());
+
+            if step + 1 >= STACK_CAPACITY - 2 {
+                assert_eq!(
+                    stack.evaluate(&pos),
+                    ev.evaluate(&pos),
+                    "mismatch at ply {}",
+                    step + 1,
+                );
+            }
+        }
+
+        // Pop back into cached range and verify incremental evaluation resumes cleanly.
+        for ply in (0..total_pushes).rev() {
+            stack.pop();
+            if ply >= STACK_CAPACITY - 2 || ply == 0 {
+                assert_eq!(
+                    stack.evaluate(&positions[ply]),
+                    ev.evaluate(&positions[ply]),
+                    "mismatch after pop to ply {ply}",
+                );
+            }
+        }
+    }
 }

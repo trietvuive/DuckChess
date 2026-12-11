@@ -196,3 +196,300 @@ fn evaluator_backend_switch() {
     assert!(nnue_score.abs() < 150);
     assert!(mat_score.abs() < 100);
 }
+
+#[test]
+fn accumulator_stack_matches_full_eval_for_all_move_types() {
+    let ev = nnue_eval();
+
+    // Helper: run every legal move from `fen`, verify exact equivalence with and
+    // without intermediate evaluation, and return the tested moves.
+    let verify_all_legal_moves = |fen: &str| {
+        let root = chess(fen);
+        let mut stack = nnue::AccumulatorStack::new(&root);
+        assert_eq!(stack.evaluate(&root), ev.evaluate(&root));
+
+        let moves = root.legal_moves();
+        assert!(!moves.is_empty(), "expected legal moves for {fen}");
+        for mv in &moves {
+            let next = root.clone().play(mv).unwrap();
+            stack.push_move(&root, mv);
+            assert_eq!(
+                stack.evaluate(&next),
+                ev.evaluate(&next),
+                "mismatch after {mv:?} from {fen}",
+            );
+            stack.pop();
+        }
+        assert_eq!(stack.evaluate(&root), ev.evaluate(&root));
+    };
+
+    // Quiet moves, captures, and startpos transitions.
+    verify_all_legal_moves("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+
+    // White quiet promotions and capture-promotions (all 4 roles).
+    verify_all_legal_moves("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    // Black quiet promotions and capture-promotions (all 4 roles).
+    verify_all_legal_moves("4k3/8/8/8/8/8/p7/1N2K3 b - - 0 1");
+
+    // En passant for White (e5xd6) and Black (d4xe3).
+    let white_ep = chess("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+    let ep_moves_w: Vec<_> = white_ep
+        .legal_moves()
+        .into_iter()
+        .filter(|m| matches!(m, Move::EnPassant { .. }))
+        .collect();
+    assert_eq!(ep_moves_w.len(), 1);
+    verify_all_legal_moves("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+
+    let black_ep = chess("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1");
+    let ep_moves_b: Vec<_> = black_ep
+        .legal_moves()
+        .into_iter()
+        .filter(|m| matches!(m, Move::EnPassant { .. }))
+        .collect();
+    assert_eq!(ep_moves_b.len(), 1);
+    verify_all_legal_moves("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1");
+
+    // Kingside & queenside castling for White and Black.
+    let white_castle = chess("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+    let castle_moves_w: Vec<_> = white_castle
+        .legal_moves()
+        .into_iter()
+        .filter(|m| matches!(m, Move::Castle { .. }))
+        .collect();
+    assert_eq!(castle_moves_w.len(), 2);
+    verify_all_legal_moves("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+
+    let black_castle = chess("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1");
+    let castle_moves_b: Vec<_> = black_castle
+        .legal_moves()
+        .into_iter()
+        .filter(|m| matches!(m, Move::Castle { .. }))
+        .collect();
+    assert_eq!(castle_moves_b.len(), 2);
+    verify_all_legal_moves("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1");
+}
+
+#[test]
+fn accumulator_stack_null_moves_reset_and_insufficient_material() {
+    let ev = nnue_eval();
+
+    // Null moves interleaved with real moves (both lazy and materialized).
+    let pos0 = chess("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+    let mut stack = nnue::AccumulatorStack::new(&pos0);
+
+    let m1 = pos0
+        .legal_moves()
+        .into_iter()
+        .find(|m| matches!(m, Move::Castle { .. }))
+        .expect("Kiwipete should have castling");
+    let pos1 = pos0.clone().play(&m1).unwrap();
+    stack.push_move(&pos0, &m1);
+
+    // Null move while ply 1 is still dirty.
+    let pos2 = pos1.clone().swap_turn().unwrap();
+    stack.push_null();
+    // Second consecutive null move.
+    let pos3 = pos2.clone().swap_turn().unwrap();
+    stack.push_null();
+
+    // Real move after consecutive null moves, still without any prior evaluate().
+    let m4 = pos3
+        .legal_moves()
+        .into_iter()
+        .find(Move::is_capture)
+        .expect("capture after null moves");
+    let pos4 = pos3.clone().play(&m4).unwrap();
+    stack.push_move(&pos3, &m4);
+
+    assert_eq!(stack.evaluate(&pos4), ev.evaluate(&pos4));
+    stack.pop();
+    assert_eq!(stack.evaluate(&pos3), ev.evaluate(&pos3));
+    stack.pop();
+    assert_eq!(stack.evaluate(&pos2), ev.evaluate(&pos2));
+    stack.pop();
+    assert_eq!(stack.evaluate(&pos1), ev.evaluate(&pos1));
+    stack.pop();
+    assert_eq!(stack.evaluate(&pos0), ev.evaluate(&pos0));
+
+    // Reset mid-tree to a capture-into-insufficient-material position.
+    stack.push_move(&pos0, &m1);
+    let endgame = chess("4k3/8/8/8/4p3/3K4/8/8 w - - 0 1");
+    stack.reset(&endgame);
+    assert_eq!(stack.evaluate(&endgame), ev.evaluate(&endgame));
+
+    let kxe4 = Move::Normal {
+        role: Role::King,
+        from: Square::D3,
+        capture: Some(Role::Pawn),
+        to: Square::E4,
+        promotion: None,
+    };
+    let kvsk = endgame.clone().play(&kxe4).unwrap();
+    stack.push_move(&endgame, &kxe4);
+    assert_eq!(stack.evaluate(&kvsk), 0);
+    assert_eq!(ev.evaluate(&kvsk), 0);
+    stack.pop();
+    assert_eq!(stack.evaluate(&endgame), ev.evaluate(&endgame));
+}
+
+#[test]
+fn accumulator_stack_kiwipete_three_ply_dfs_matches_full_eval() {
+    let ev = nnue_eval();
+    let root = chess("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+    let mut stack = nnue::AccumulatorStack::new(&root);
+    assert_eq!(stack.evaluate(&root), ev.evaluate(&root));
+
+    let mut visited = 0usize;
+    let mut evaluated = 0usize;
+    let mut saw_castle = false;
+    let mut saw_ep = false;
+    let mut saw_capture = false;
+
+    // 3-ply DFS from Kiwipete: explore every root move (48), a representative set
+    // of ply-2 responses (including all special moves), and ply-3 replies.
+    // Deliberately skip evaluating some interior nodes so multi-ply lazy
+    // materialization and un-evaluated cut-node pops are exercised too.
+    let ply1_moves = root.legal_moves();
+    for (i1, m1) in ply1_moves.iter().enumerate() {
+        let p1 = root.clone().play(m1).unwrap();
+        stack.push_move(&root, m1);
+        visited += 1;
+
+        if matches!(m1, Move::Castle { .. }) {
+            saw_castle = true;
+        }
+        if m1.is_capture() {
+            saw_capture = true;
+        }
+
+        // Only evaluate even ply-1 nodes so odd ply-1 nodes stay lazy until ply 2/3.
+        if i1 % 2 == 0 {
+            assert_eq!(
+                stack.evaluate(&p1),
+                ev.evaluate(&p1),
+                "ply 1 mismatch after {m1:?}",
+            );
+            evaluated += 1;
+        }
+
+        // Occasionally test a null-move branch from ply 1 (when not in check).
+        if i1 % 11 == 0
+            && !p1.is_check()
+            && let Ok(p1_null) = p1.clone().swap_turn()
+        {
+            stack.push_null();
+            assert_eq!(
+                stack.evaluate(&p1_null),
+                ev.evaluate(&p1_null),
+                "null-move mismatch after {m1:?}",
+            );
+            evaluated += 1;
+            stack.pop();
+        }
+
+        let ply2_moves = p1.legal_moves();
+        for (i2, m2) in ply2_moves.iter().enumerate() {
+            let is_special = matches!(m2, Move::Castle { .. } | Move::EnPassant { .. })
+                || m2.promotion().is_some();
+            // Always walk all special moves and the first 6 replies at ply 2,
+            // plus every 7th reply, keeping debug runtime fast while covering
+            // hundreds of 3-ply transitions across all move types.
+            if !is_special && i2 >= 6 && i2 % 7 != 0 {
+                continue;
+            }
+
+            let p2 = p1.clone().play(m2).unwrap();
+            stack.push_move(&p1, m2);
+            visited += 1;
+
+            if matches!(m2, Move::Castle { .. }) {
+                saw_castle = true;
+            }
+            if matches!(m2, Move::EnPassant { .. }) {
+                saw_ep = true;
+            }
+
+            // Skip evaluating some ply-2 nodes so ply-3 triggers multi-ply materialization.
+            if i2 % 3 == 0 {
+                assert_eq!(
+                    stack.evaluate(&p2),
+                    ev.evaluate(&p2),
+                    "ply 2 mismatch after {m1:?} -> {m2:?}",
+                );
+                evaluated += 1;
+            }
+
+            let ply3_moves = p2.legal_moves();
+            for (i3, m3) in ply3_moves.iter().enumerate() {
+                let is_special3 = matches!(m3, Move::Castle { .. } | Move::EnPassant { .. })
+                    || m3.promotion().is_some();
+                if !is_special3 && i3 >= 4 && i3 % 11 != 0 {
+                    continue;
+                }
+
+                let p3 = p2.clone().play(m3).unwrap();
+                stack.push_move(&p2, m3);
+                visited += 1;
+
+                if matches!(m3, Move::EnPassant { .. }) {
+                    saw_ep = true;
+                }
+
+                // Leave 1 in 5 leaves un-evaluated to test un-materialized pops.
+                if i3 % 5 != 4 {
+                    assert_eq!(
+                        stack.evaluate(&p3),
+                        ev.evaluate(&p3),
+                        "ply 3 mismatch after {m1:?} -> {m2:?} -> {m3:?}",
+                    );
+                    evaluated += 1;
+                }
+
+                stack.pop();
+            }
+
+            stack.pop();
+        }
+
+        stack.pop();
+    }
+
+    assert!(visited > 1_000, "expected >1000 transitions, got {visited}");
+    assert!(
+        evaluated > 1_000,
+        "expected >1000 evaluated nodes, got {evaluated}",
+    );
+    assert!(saw_castle, "Kiwipete 3-ply DFS should cover castling");
+    assert!(saw_ep, "Kiwipete 3-ply DFS should cover en passant");
+    assert!(saw_capture, "Kiwipete 3-ply DFS should cover captures");
+    assert_eq!(stack.evaluate(&root), ev.evaluate(&root));
+
+    // Also run a 2-ply DFS from a promotion-rich Perft position (position 5)
+    // to exercise lazy multi-ply transitions through quiet & capture promotions.
+    let promo_root = chess("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8");
+    stack.reset(&promo_root);
+    let mut saw_promo = false;
+    for m1 in promo_root.legal_moves() {
+        if m1.promotion().is_none() {
+            continue;
+        }
+        saw_promo = true;
+        let p1 = promo_root.clone().play(&m1).unwrap();
+        stack.push_move(&promo_root, &m1);
+        for m2 in p1.legal_moves() {
+            let p2 = p1.clone().play(&m2).unwrap();
+            stack.push_move(&p1, &m2);
+            assert_eq!(
+                stack.evaluate(&p2),
+                ev.evaluate(&p2),
+                "promo 2-ply mismatch after {m1:?} -> {m2:?}",
+            );
+            stack.pop();
+        }
+        assert_eq!(stack.evaluate(&p1), ev.evaluate(&p1));
+        stack.pop();
+    }
+    assert!(saw_promo, "expected promotions in Perft position 5");
+    assert_eq!(stack.evaluate(&promo_root), ev.evaluate(&promo_root));
+}
