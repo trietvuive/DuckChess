@@ -1,26 +1,42 @@
-//! Negamax search with alpha-beta pruning, PVS, LMR, null-move pruning, and quiescence.
+//! Negamax search with alpha-beta pruning, PVS, logarithmic LMR, RFP, razoring,
+//! IIR, LMP, futility pruning, SEE pruning, null-move pruning, staged TT move,
+//! incremental NNUE evaluation, and quiescence search.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use shakmaty::{Bitboard, Chess, Move, Position};
+use shakmaty::{Bitboard, Chess, Color, Move, Position, Rank, Role, Square, attacks};
 
-use crate::engine::eval::{Evaluator, is_insufficient_material, piece_value};
+use crate::engine::eval::nnue::AccumulatorStack;
+use crate::engine::eval::{EvalKind, Evaluator, is_insufficient_material, piece_value};
 use crate::engine::position_hash;
-use crate::engine::tt::{PackedMove, TTFlag, TranspositionTable};
+use crate::engine::tt::{PackedMove, TTEntry, TTFlag, TranspositionTable};
 
 use super::ordering::{
-    HistoryTable, KillerMoves, MAX_MOVES, captured_role, pick_next_move, score_moves,
-    score_tactical_move,
+    CaptureHistory, CounterMoveTable, HistoryTable, KillerMoves, MAX_MOVES, captured_role,
+    pick_next_move, promotion_role, score_moves, score_tactical_move,
 };
 use super::pv::PvTable;
+use super::see::see_ge;
 use super::types::{
     DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, score_from_tt, score_to_tt,
 };
 
-const DELTA_MARGIN: i32 = 600;
-const DELTA_PIECE_SCALE: i32 = 4;
+const EVAL_NONE: i32 = -INFINITY - 1;
+
+/// Precomputed logarithmic Late Move Reduction table: `0.75 + ln(d) * ln(m) / 2.25`.
+static LMR_TABLE: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
+    let mut table = [[0i32; 64]; 64];
+    for (d, row) in table.iter_mut().enumerate().skip(1) {
+        let ln_d = (d as f64).ln();
+        for (m, cell) in row.iter_mut().enumerate().skip(1) {
+            let r = 0.75 + ln_d * (m as f64).ln() / 2.25;
+            *cell = r as i32;
+        }
+    }
+    table
+});
 
 /// Alpha-beta search window `[alpha, beta]`.
 #[derive(Clone, Copy)]
@@ -47,9 +63,15 @@ pub(super) struct RootCandidate {
 pub(super) struct SearchWorker {
     pub(super) tt: Arc<TranspositionTable>,
     pub(super) evaluator: Evaluator,
+    pub(super) nnue_stack: Option<AccumulatorStack>,
+    pub(super) margin_scale: i32,
     pub(super) killers: KillerMoves,
+    pub(super) countermoves: CounterMoveTable,
     pub(super) history: HistoryTable,
+    pub(super) capture_history: CaptureHistory,
     pub(super) pv: PvTable,
+    pub(super) eval_stack: [i32; MAX_PLY + 2],
+    pub(super) move_stack: [Option<(Color, Role, Square)>; MAX_PLY + 2],
     pub(super) hash_stack: Vec<u64>,
     pub(super) root_history_len: usize,
     pub(super) external_stop: Arc<AtomicBool>,
@@ -71,6 +93,7 @@ impl SearchWorker {
     pub(super) fn new(
         tt: Arc<TranspositionTable>,
         evaluator: Evaluator,
+        root_pos: &Chess,
         history: &[u64],
         root_hash: u64,
         external_stop: Arc<AtomicBool>,
@@ -89,13 +112,23 @@ impl SearchWorker {
         let root_history_len = hash_stack.len() - 1;
 
         let check_interval = node_limit.map_or(1024, |limit| (limit / 8).clamp(1, 1024));
+        let (nnue_stack, margin_scale) = match evaluator.backend() {
+            EvalKind::Nnue => (Some(AccumulatorStack::new(root_pos)), 2),
+            EvalKind::Material => (None, 1),
+        };
 
         Self {
             tt,
             evaluator,
+            nnue_stack,
+            margin_scale,
             killers: KillerMoves::new(),
+            countermoves: CounterMoveTable::new(),
             history: HistoryTable::new(),
+            capture_history: CaptureHistory::new(),
             pv: PvTable::new(),
+            eval_stack: [EVAL_NONE; MAX_PLY + 2],
+            move_stack: [None; MAX_PLY + 2],
             hash_stack,
             root_history_len,
             external_stop,
@@ -110,6 +143,36 @@ impl SearchWorker {
             seldepth: 0,
             aborted: false,
             allow_time_abort: false,
+        }
+    }
+
+    #[inline]
+    fn evaluate_current(&mut self, pos: &Chess) -> i32 {
+        if let Some(ref mut stack) = self.nnue_stack {
+            stack.evaluate(pos)
+        } else {
+            self.evaluator.evaluate(pos)
+        }
+    }
+
+    #[inline]
+    fn push_nnue_move(&mut self, prev_pos: &Chess, mv: &Move) {
+        if let Some(ref mut stack) = self.nnue_stack {
+            stack.push_move(prev_pos, mv);
+        }
+    }
+
+    #[inline]
+    fn push_nnue_null(&mut self) {
+        if let Some(ref mut stack) = self.nnue_stack {
+            stack.push_null();
+        }
+    }
+
+    #[inline]
+    fn pop_nnue(&mut self) {
+        if let Some(ref mut stack) = self.nnue_stack {
+            stack.pop();
         }
     }
 
@@ -128,7 +191,7 @@ impl SearchWorker {
         self.global_nodes.load(Ordering::Relaxed) + (self.local_nodes - self.flushed_nodes)
     }
 
-    /// Poll external/internal stop flags, node cap, and time budget.
+    /// Poll external/internal stop flags, node cap, and hard time budget.
     pub(super) fn poll_limits(&mut self) -> bool {
         if self.aborted {
             return true;
@@ -219,9 +282,10 @@ impl SearchWorker {
         }
 
         let root_hash = self.hash_stack[self.root_history_len];
+        let tt_entry = self.tt.probe(root_hash);
         let tt_move = preferred_move
             .map(PackedMove::from_move)
-            .or_else(|| self.tt.probe(root_hash).map(|e| e.best_move))
+            .or_else(|| tt_entry.map(|e| e.best_move))
             .unwrap_or(PackedMove::NONE);
 
         let mut legals = shakmaty::MoveList::new();
@@ -238,19 +302,31 @@ impl SearchWorker {
             };
         }
 
+        let in_check = pos.is_check();
+        let root_static_eval = if in_check {
+            EVAL_NONE
+        } else if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
+            i32::from(cached)
+        } else {
+            self.evaluate_current(pos)
+        };
+        self.eval_stack[0] = root_static_eval;
+
         let mut scores = [0i32; MAX_MOVES];
         score_moves(
+            pos,
             &legals,
             &mut scores,
-            pos.turn(),
             tt_move,
             0,
             &self.killers,
+            PackedMove::NONE,
             &self.history,
+            &self.capture_history,
         );
 
         let alpha0 = alpha;
-        let in_check = pos.is_check();
+        let side = pos.turn();
         let mut best_score = -INFINITY;
         let mut best_move: Option<Move> = None;
 
@@ -258,17 +334,29 @@ impl SearchWorker {
         for i in 0..count {
             pick_next_move(&mut legals, &mut scores, i);
             let mv = legals[i].clone();
+            let packed = PackedMove::from_move(&mv);
+            let is_quiet = !mv.is_capture() && !mv.is_promotion();
 
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(&mv);
             let child_hash = position_hash(&child_pos);
+            self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
+            self.move_stack[0] = Some((side, mv.role(), mv.to()));
+            self.push_nnue_move(pos, &mv);
 
             let score = if i == 0 {
                 -self.negamax(&child_pos, depth - 1, -beta, -alpha, 1, true, true)
             } else {
                 let gives_check = child_pos.is_check();
-                let reduction = calculate_lmr_reduction(depth, i, &mv, in_check, gives_check);
+                let reduction = if depth >= 3 && i >= 3 && is_quiet && !in_check && !gives_check {
+                    let mut r = LMR_TABLE[(depth as usize).min(63)][i.min(63)];
+                    let hist = self.history.get(side, &mv);
+                    r -= (hist / 4096).clamp(-2, 2);
+                    r.clamp(0, depth - 2)
+                } else {
+                    0
+                };
                 let reduced_depth = if reduction > 0 {
                     (depth - 1 - reduction).max(1)
                 } else {
@@ -292,6 +380,7 @@ impl SearchWorker {
                 s
             };
 
+            self.pop_nnue();
             self.hash_stack.pop();
 
             if self.aborted {
@@ -309,7 +398,7 @@ impl SearchWorker {
 
             if score > alpha {
                 alpha = score;
-                self.pv.update(0, &mv);
+                self.pv.update(0, packed);
             }
 
             if alpha >= beta {
@@ -333,6 +422,7 @@ impl SearchWorker {
                 PackedMove::from_move(bm),
                 depth.clamp(0, i32::from(i8::MAX)) as i8,
                 score_to_tt(best_score, 0),
+                eval_to_tt(root_static_eval),
                 flag,
             );
         }
@@ -340,79 +430,119 @@ impl SearchWorker {
         RootOutcome {
             best_move,
             score: best_score,
-            pv: self.pv.root_pv(),
+            pv: self.pv.root_pv(pos),
         }
     }
 
-    /// Root search used when `randomness > 0`: computes exact scores for the top `num_pvs`
-    /// moves and every move within `randomness` centipawns of the best move, pruning worse
-    /// moves with alpha-beta.
-    pub(super) fn search_root_candidates(
+    /// Fast final-depth candidate collector for `Randomness > 0`.
+    ///
+    /// Reuses the warm transposition table from the completed iterative deepening
+    /// search: tests each alternative root move with a fast null-window scout at
+    /// `best_score - randomness` and only performs a full-window PV re-search for
+    /// moves that actually clear the threshold.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_random_candidates(
         &mut self,
         pos: &Chess,
         root_moves: &[Move],
         depth: i32,
+        best_move: &Move,
+        best_score: i32,
+        best_pv: Vec<Move>,
         randomness: u32,
-        num_pvs: usize,
-        prev_order: &[Move],
     ) -> Vec<RootCandidate> {
-        let mut legals = shakmaty::MoveList::new();
-        for mv in prev_order {
-            if root_moves.iter().any(|r| r == mv) {
-                legals.push(mv.clone());
-            }
-        }
-        for mv in root_moves {
-            if !legals.iter().any(|existing| existing == mv) {
-                legals.push(mv.clone());
-            }
-        }
+        let mut candidates = Vec::with_capacity(root_moves.len().min(8));
+        candidates.push(RootCandidate {
+            mv: best_move.clone(),
+            score: best_score,
+            pv: best_pv,
+        });
 
-        let mut candidates: Vec<RootCandidate> = Vec::with_capacity(legals.len());
         let window = randomness as i32;
+        let side = pos.turn();
+        self.eval_stack[0] = if pos.is_check() {
+            EVAL_NONE
+        } else {
+            self.evaluate_current(pos)
+        };
 
-        for mv in &legals {
+        let mut max_score = best_score;
+
+        for mv in root_moves {
+            if mv == best_move {
+                continue;
+            }
             if self.poll_limits() {
-                return Vec::new();
+                break;
             }
 
-            let low = if candidates.len() < num_pvs {
-                -INFINITY
-            } else {
-                let best = candidates[0].score;
-                let nth = candidates[num_pvs - 1].score;
-                (nth.min(best.saturating_sub(window)) - 1).max(-INFINITY)
-            };
+            let threshold = max_score.saturating_sub(window).max(-INFINITY + 1);
 
-            self.pv.clear_ply(1);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
             let child_hash = position_hash(&child_pos);
+            self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
+            self.move_stack[0] = Some((side, mv.role(), mv.to()));
+            self.push_nnue_move(pos, mv);
 
-            let score = -self.negamax(&child_pos, depth - 1, -INFINITY, -low, 1, true, true);
+            // Fast null-window scout: checks whether `score(mv) >= threshold`.
+            let scout = -self.negamax(
+                &child_pos,
+                depth - 1,
+                -threshold,
+                -threshold + 1,
+                1,
+                false,
+                true,
+            );
 
+            let exact = if !self.aborted && scout >= threshold {
+                self.pv.clear_ply(1);
+                let s = -self.negamax(
+                    &child_pos,
+                    depth - 1,
+                    -INFINITY,
+                    -threshold + 1,
+                    1,
+                    true,
+                    true,
+                );
+                Some(s)
+            } else {
+                None
+            };
+
+            self.pop_nnue();
             self.hash_stack.pop();
 
             if self.aborted {
-                return Vec::new();
+                break;
             }
 
-            if score > low || candidates.len() < num_pvs {
-                self.pv.update(0, mv);
+            if let Some(score) = exact
+                && score >= threshold
+            {
+                if score > max_score {
+                    max_score = score;
+                }
+                self.pv.update(0, PackedMove::from_move(mv));
                 candidates.push(RootCandidate {
                     mv: mv.clone(),
                     score,
-                    pv: self.pv.root_pv(),
+                    pv: self.pv.root_pv(pos),
                 });
-                candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
             }
         }
 
+        let final_threshold = max_score.saturating_sub(window);
+        candidates.retain(|c| c.score >= final_threshold);
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
         candidates
     }
 
-    /// Core alpha-beta negamax with TT, check extension, NMP, PVS, and LMR.
+    /// Core alpha-beta negamax with TT, check extension, RFP, razoring, NMP, IIR,
+    /// staged TT move, LMP, futility pruning, SEE pruning, PVS, and logarithmic LMR.
     #[allow(clippy::too_many_arguments)]
     fn negamax(
         &mut self,
@@ -433,17 +563,17 @@ impl SearchWorker {
         self.pv.clear_ply(ply);
 
         let hash = self.hash_stack[self.hash_stack.len() - 1];
+        let in_check = pos.is_check();
 
-        // Draw detection at interior nodes.
+        // Draw detection and mate-distance pruning at interior nodes.
         if ply > 0 {
             if is_insufficient_material(pos) || self.is_repetition(hash, pos.halfmoves()) {
                 return DRAW_SCORE;
             }
-            if pos.halfmoves() >= 100 && (!pos.is_check() || !pos.legal_moves().is_empty()) {
+            if pos.halfmoves() >= 100 && (!in_check || !pos.legal_moves().is_empty()) {
                 return DRAW_SCORE;
             }
 
-            // Mate distance pruning.
             alpha = alpha.max(-MATE_SCORE + ply as i32);
             beta = beta.min(MATE_SCORE - ply as i32 - 1);
             if alpha >= beta {
@@ -452,20 +582,24 @@ impl SearchWorker {
         }
 
         if ply >= MAX_PLY {
-            return self.evaluator.evaluate(pos);
+            return self.evaluate_current(pos);
         }
 
-        let in_check = pos.is_check();
         if in_check && ply + 1 < MAX_PLY {
             depth += 1;
         }
 
-        // Single TT probe per node (uses extended depth so probe and store match).
+        // Single TT probe per node (reused directly if dropping into quiescence).
         let tt_entry = self.tt.probe(hash);
         let tt_move = tt_entry.map_or(PackedMove::NONE, |e| e.best_move);
+
+        if depth <= 0 {
+            return self
+                .quiescence_inner(pos, alpha, beta, ply, is_pv, hash, in_check, tt_entry, None);
+        }
+
         if !is_pv
             && ply > 0
-            && depth > 0
             && let Some(entry) = tt_entry
             && i32::from(entry.depth) >= depth
         {
@@ -478,8 +612,79 @@ impl SearchWorker {
             }
         }
 
-        if depth <= 0 {
-            return self.quiescence(pos, alpha, beta, ply, is_pv);
+        // Static evaluation (from TT cache when available), eval stack, and `improving` flag.
+        let (raw_static_eval, eval, improving) = if in_check {
+            self.eval_stack[ply] = EVAL_NONE;
+            (EVAL_NONE, EVAL_NONE, false)
+        } else {
+            let raw = if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
+                i32::from(cached)
+            } else {
+                self.evaluate_current(pos)
+            };
+            self.eval_stack[ply] = raw;
+
+            let mut adjusted = raw;
+            if let Some(entry) = tt_entry {
+                let tt_score = score_from_tt(entry.score, ply);
+                if tt_score.abs() < MATE_THRESHOLD {
+                    let refine = match entry.flag {
+                        TTFlag::Exact => true,
+                        TTFlag::LowerBound => tt_score > adjusted,
+                        TTFlag::UpperBound => tt_score < adjusted,
+                    };
+                    if refine {
+                        adjusted = tt_score;
+                    }
+                }
+            }
+
+            let imp = if ply >= 2 && self.eval_stack[ply - 2] != EVAL_NONE {
+                raw > self.eval_stack[ply - 2]
+            } else if ply >= 4 && self.eval_stack[ply - 4] != EVAL_NONE {
+                raw > self.eval_stack[ply - 4]
+            } else {
+                false
+            };
+
+            (raw, adjusted, imp)
+        };
+
+        // Reverse Futility Pruning (RFP): static eval far above beta at shallow non-PV nodes.
+        if !is_pv
+            && !in_check
+            && depth <= 7
+            && beta.abs() < MATE_THRESHOLD
+            && eval.abs() < MATE_THRESHOLD
+        {
+            let rfp_margin = (95 * depth - if improving { 45 } else { 0 }) * self.margin_scale;
+            if eval - rfp_margin >= beta {
+                return eval;
+            }
+        }
+
+        // Razoring: static eval far below alpha at depth <= 2 -> verify with qsearch.
+        if !is_pv && !in_check && depth <= 2 && alpha.abs() < MATE_THRESHOLD {
+            let razor_margin = (150 + 175 * depth) * self.margin_scale;
+            if eval + razor_margin <= alpha {
+                let qscore = self.quiescence_inner(
+                    pos,
+                    alpha,
+                    beta,
+                    ply,
+                    false,
+                    hash,
+                    false,
+                    tt_entry,
+                    Some(raw_static_eval),
+                );
+                if self.aborted {
+                    return 0;
+                }
+                if qscore <= alpha {
+                    return qscore;
+                }
+            }
         }
 
         // Null-move pruning (skip in PV, in check, consecutive null moves, or pawn-only endgames).
@@ -488,13 +693,18 @@ impl SearchWorker {
             && allow_null
             && depth >= 3
             && ply > 0
+            && beta.abs() < MATE_THRESHOLD
+            && eval >= beta
             && has_non_pawn_material(pos)
             && let Ok(null_pos) = pos.clone().swap_turn()
         {
-            let reduction = 3 + depth / 6;
+            let reduction = 3 + depth / 4 + ((eval - beta) / (200 * self.margin_scale)).clamp(0, 3);
             let null_depth = (depth - 1 - reduction).max(0);
             let null_hash = position_hash(&null_pos);
+            self.tt.prefetch(null_hash);
             self.hash_stack.push(null_hash);
+            self.move_stack[ply] = None;
+            self.push_nnue_null();
 
             let null_score = -self.negamax(
                 &null_pos,
@@ -506,6 +716,7 @@ impl SearchWorker {
                 false,
             );
 
+            self.pop_nnue();
             self.hash_stack.pop();
 
             if self.aborted {
@@ -520,6 +731,89 @@ impl SearchWorker {
             }
         }
 
+        // Internal Iterative Reductions (IIR): reduce depth when no TT move is available.
+        if depth >= 4 && tt_move.is_none() {
+            depth -= 1;
+        }
+
+        let alpha0 = alpha;
+        let side = pos.turn();
+        let prev_move = if ply > 0 {
+            self.move_stack[ply - 1]
+        } else {
+            None
+        };
+        let countermove = prev_move.map_or(PackedMove::NONE, |(c, r, sq)| {
+            self.countermoves.get(c, r, sq)
+        });
+
+        let mut best_score = -INFINITY;
+        let mut best_move = PackedMove::NONE;
+        let mut moves_searched = 0usize;
+        let mut quiet_searched = 0usize;
+
+        // Stage 1: Try the TT move first (avoiding legal_moves + score_moves on TT cutoffs).
+        let searched_tt_mv = tt_move.to_move(pos);
+        if let Some(ref mv) = searched_tt_mv {
+            let is_quiet = !mv.is_capture() && !mv.is_promotion();
+            let packed = PackedMove::from_move(mv);
+
+            let mut child_pos = pos.clone();
+            child_pos.play_unchecked(mv);
+            let child_hash = position_hash(&child_pos);
+            self.tt.prefetch(child_hash);
+            self.hash_stack.push(child_hash);
+            self.move_stack[ply] = Some((side, mv.role(), mv.to()));
+            self.push_nnue_move(pos, mv);
+
+            let score = -self.negamax(&child_pos, depth - 1, -beta, -alpha, ply + 1, is_pv, true);
+
+            self.pop_nnue();
+            self.hash_stack.pop();
+
+            if self.aborted {
+                return 0;
+            }
+
+            moves_searched = 1;
+            if is_quiet {
+                quiet_searched = 1;
+            }
+            best_score = score;
+            best_move = packed;
+
+            if score > alpha {
+                alpha = score;
+                if is_pv {
+                    self.pv.update(ply, packed);
+                }
+            }
+
+            if alpha >= beta {
+                if !in_check {
+                    if is_quiet {
+                        self.killers.add(packed, ply);
+                        self.history.add(side, mv, depth);
+                        if let Some((pc, pr, psq)) = prev_move {
+                            self.countermoves.set(pc, pr, psq, packed);
+                        }
+                    } else if mv.is_capture() {
+                        self.capture_history.add(side, mv, depth);
+                    }
+                }
+                self.tt.store(
+                    hash,
+                    best_move,
+                    depth.clamp(0, i32::from(i8::MAX)) as i8,
+                    score_to_tt(best_score, ply),
+                    eval_to_tt(raw_static_eval),
+                    TTFlag::LowerBound,
+                );
+                return best_score;
+            }
+        }
+
+        // Stage 2: Generate and score all remaining legal moves.
         let mut legals = pos.legal_moves();
         if legals.is_empty() {
             return if in_check {
@@ -529,40 +823,114 @@ impl SearchWorker {
             };
         }
 
+        if let Some(ref tt_mv) = searched_tt_mv
+            && let Some(pos_idx) = legals.iter().position(|m| m == tt_mv)
+        {
+            legals.swap_remove(pos_idx);
+        }
+
         let mut scores = [0i32; MAX_MOVES];
-        let side = pos.turn();
         score_moves(
+            pos,
             &legals,
             &mut scores,
-            side,
-            tt_move,
+            PackedMove::NONE,
             ply,
             &self.killers,
+            countermove,
             &self.history,
+            &self.capture_history,
         );
 
-        let alpha0 = alpha;
-        let mut best_score = -INFINITY;
-        let mut best_move = PackedMove::NONE;
         let mut tried_quiets = [0usize; MAX_MOVES];
         let mut quiet_count = 0usize;
+        let mut tried_captures = [0usize; MAX_MOVES];
+        let mut capture_count = 0usize;
 
         let count = legals.len().min(MAX_MOVES);
         for i in 0..count {
             pick_next_move(&mut legals, &mut scores, i);
             let mv = &legals[i];
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
+            let packed = PackedMove::from_move(mv);
 
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
-            let child_hash = position_hash(&child_pos);
-            self.hash_stack.push(child_hash);
+            let gives_check = child_pos.is_check();
 
-            let score = if i == 0 {
+            // Move-loop pruning (LMP, futility pruning, SEE pruning) for non-PV, non-checking moves.
+            if !is_pv
+                && !in_check
+                && moves_searched > 0
+                && best_score > -MATE_THRESHOLD
+                && !gives_check
+            {
+                if is_quiet {
+                    // Late Move Pruning (LMP).
+                    if depth <= 5 {
+                        let lmp_limit = if improving {
+                            ((3 + depth * depth) * 3 / 2) as usize
+                        } else {
+                            (3 + depth * depth) as usize
+                        };
+                        if quiet_searched >= lmp_limit {
+                            continue;
+                        }
+                    }
+
+                    // Futility Pruning.
+                    if depth <= 4 && alpha.abs() < MATE_THRESHOLD {
+                        let fp_margin = (120 + 110 * depth) * self.margin_scale;
+                        if raw_static_eval + fp_margin <= alpha {
+                            continue;
+                        }
+                    }
+
+                    // Quiet SEE Pruning at low depth.
+                    if depth <= 5 && !see_ge(pos, mv, -20 * depth * depth) {
+                        continue;
+                    }
+                } else if mv.is_capture()
+                    && !mv.is_promotion()
+                    && depth <= 6
+                    && !see_ge(pos, mv, -90 * depth)
+                {
+                    // Capture SEE Pruning at low depth.
+                    continue;
+                }
+            }
+
+            let child_hash = position_hash(&child_pos);
+            self.tt.prefetch(child_hash);
+            self.hash_stack.push(child_hash);
+            self.move_stack[ply] = Some((side, mv.role(), mv.to()));
+            self.push_nnue_move(pos, mv);
+
+            let score = if moves_searched == 0 {
                 -self.negamax(&child_pos, depth - 1, -beta, -alpha, ply + 1, is_pv, true)
             } else {
-                let gives_check = child_pos.is_check();
-                let reduction = calculate_lmr_reduction(depth, i, mv, in_check, gives_check);
+                // Logarithmic LMR for quiet non-checking moves.
+                let reduction =
+                    if depth >= 3 && moves_searched >= 2 && is_quiet && !in_check && !gives_check {
+                        let mut r = LMR_TABLE[(depth as usize).min(63)][moves_searched.min(63)];
+                        if !is_pv {
+                            r += 1;
+                        }
+                        if !improving {
+                            r += 1;
+                        }
+                        let is_killer_or_counter = self.killers.is_killer(packed, ply)
+                            || (!countermove.is_none() && packed == countermove);
+                        if is_killer_or_counter {
+                            r -= 1;
+                        }
+                        let hist = self.history.get(side, mv);
+                        r -= (hist / 4096).clamp(-2, 2);
+                        r.clamp(0, depth - 2)
+                    } else {
+                        0
+                    };
+
                 let reduced_depth = if reduction > 0 {
                     (depth - 1 - reduction).max(1)
                 } else {
@@ -599,30 +967,58 @@ impl SearchWorker {
                 s
             };
 
+            self.pop_nnue();
             self.hash_stack.pop();
 
             if self.aborted {
                 return 0;
             }
 
+            moves_searched += 1;
+            if is_quiet {
+                quiet_searched += 1;
+            }
+
             if score > best_score {
                 best_score = score;
-                best_move = PackedMove::from_move(mv);
+                best_move = packed;
             }
 
             if score > alpha {
                 alpha = score;
                 if is_pv {
-                    self.pv.update(ply, mv);
+                    self.pv.update(ply, packed);
                 }
             }
 
             if alpha >= beta {
-                if !in_check && is_quiet {
-                    self.killers.add(mv, ply);
-                    self.history.add(side, mv, depth);
-                    for &prev_idx in &tried_quiets[..quiet_count] {
-                        self.history.penalize(side, &legals[prev_idx], depth);
+                if !in_check {
+                    if is_quiet {
+                        self.killers.add(packed, ply);
+                        self.history.add(side, mv, depth);
+                        if let Some((pc, pr, psq)) = prev_move {
+                            self.countermoves.set(pc, pr, psq, packed);
+                        }
+                        if let Some(ref tt_mv) = searched_tt_mv
+                            && !tt_mv.is_capture()
+                            && !tt_mv.is_promotion()
+                        {
+                            self.history.penalize(side, tt_mv, depth);
+                        }
+                        for &prev_idx in &tried_quiets[..quiet_count] {
+                            self.history.penalize(side, &legals[prev_idx], depth);
+                        }
+                    } else if mv.is_capture() {
+                        self.capture_history.add(side, mv, depth);
+                    }
+                    if let Some(ref tt_mv) = searched_tt_mv
+                        && tt_mv.is_capture()
+                    {
+                        self.capture_history.penalize(side, tt_mv, depth);
+                    }
+                    for &prev_idx in &tried_captures[..capture_count] {
+                        self.capture_history
+                            .penalize(side, &legals[prev_idx], depth);
                     }
                 }
                 break;
@@ -631,6 +1027,9 @@ impl SearchWorker {
             if is_quiet && quiet_count < MAX_MOVES {
                 tried_quiets[quiet_count] = i;
                 quiet_count += 1;
+            } else if mv.is_capture() && capture_count < MAX_MOVES {
+                tried_captures[capture_count] = i;
+                capture_count += 1;
             }
         }
 
@@ -646,21 +1045,22 @@ impl SearchWorker {
             best_move,
             depth.clamp(0, i32::from(i8::MAX)) as i8,
             score_to_tt(best_score, ply),
+            eval_to_tt(raw_static_eval),
             flag,
         );
 
         best_score
     }
 
-    /// Quiescence search: fail-soft tactical search with proper in-check handling,
-    /// MVV-LVA ordering, delta pruning, and TT caching.
+    /// Recursive quiescence entry point (called from inside quiescence after a tactical move).
     fn quiescence(
         &mut self,
         pos: &Chess,
-        mut alpha: i32,
+        alpha: i32,
         beta: i32,
         ply: usize,
         is_pv: bool,
+        hash: u64,
     ) -> i32 {
         if self.tick_node() {
             return 0;
@@ -672,15 +1072,33 @@ impl SearchWorker {
         if is_insufficient_material(pos) {
             return DRAW_SCORE;
         }
-        if pos.halfmoves() >= 100 && (!pos.is_check() || !pos.legal_moves().is_empty()) {
+        let in_check = pos.is_check();
+        if pos.halfmoves() >= 100 && (!in_check || !pos.legal_moves().is_empty()) {
             return DRAW_SCORE;
         }
         if ply >= MAX_PLY {
-            return self.evaluator.evaluate(pos);
+            return self.evaluate_current(pos);
         }
 
-        let hash = position_hash(pos);
         let tt_entry = self.tt.probe(hash);
+        self.quiescence_inner(pos, alpha, beta, ply, is_pv, hash, in_check, tt_entry, None)
+    }
+
+    /// Core quiescence search sharing already-computed node work with `negamax`
+    /// (avoiding duplicate node counts, TT probes, hashes, and check/draw tests).
+    #[allow(clippy::too_many_arguments)]
+    fn quiescence_inner(
+        &mut self,
+        pos: &Chess,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        is_pv: bool,
+        hash: u64,
+        in_check: bool,
+        tt_entry: Option<TTEntry>,
+        known_eval: Option<i32>,
+    ) -> i32 {
         let tt_move = tt_entry.map_or(PackedMove::NONE, |e| e.best_move);
         if !is_pv
             && let Some(entry) = tt_entry
@@ -695,13 +1113,14 @@ impl SearchWorker {
             }
         }
 
-        let in_check = pos.is_check();
         let alpha0 = alpha;
-        let mut stand_pat = -INFINITY;
+        let mut stand_pat = EVAL_NONE;
         let mut best_score = -INFINITY;
 
         if !in_check {
-            stand_pat = self.evaluator.evaluate(pos);
+            stand_pat = known_eval
+                .or_else(|| tt_entry.and_then(|e| e.static_eval).map(i32::from))
+                .unwrap_or_else(|| self.evaluate_current(pos));
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -711,23 +1130,37 @@ impl SearchWorker {
             }
         }
 
-        let legals = pos.legal_moves();
+        // Fast tactical generation: when not in check and no pawns are on the pre-promotion
+        // rank, `capture_moves()` yields the exact set of tactical moves without generating quiets.
+        let legals = if in_check || has_promoting_pawn(pos) {
+            pos.legal_moves()
+        } else {
+            pos.capture_moves()
+        };
         if in_check && legals.is_empty() {
             return -MATE_SCORE + ply as i32;
         }
 
-        // Collect & score either all evasions (when in check) or captures + promotions.
+        let side = pos.turn();
         let mut candidates = [(0usize, 0i32); MAX_MOVES];
         let mut n_candidates = 0usize;
         for (idx, mv) in legals.iter().enumerate().take(MAX_MOVES) {
             if !in_check && !mv.is_capture() && !mv.is_promotion() {
                 continue;
             }
-            candidates[n_candidates] = (idx, score_tactical_move(mv, tt_move));
+            candidates[n_candidates] = (
+                idx,
+                score_tactical_move(mv, side, tt_move, &self.capture_history),
+            );
             n_candidates += 1;
         }
 
         let mut best_move = PackedMove::NONE;
+        let (delta_scale, delta_margin) = if self.margin_scale >= 2 {
+            (3, 500)
+        } else {
+            (1, 200)
+        };
 
         for i in 0..n_candidates {
             // Incremental selection sort over tactical candidates.
@@ -743,18 +1176,28 @@ impl SearchWorker {
 
             let mv = &legals[candidates[i].0];
 
-            let mut child_pos = pos.clone();
-            child_pos.play_unchecked(mv);
-
-            // Delta pruning: skip hopeless captures unless in check, promoting, or giving check.
-            if !in_check && !mv.is_promotion() && !child_pos.is_check() {
-                let gain = captured_role(mv).map_or(0, piece_value) * DELTA_PIECE_SCALE;
-                if stand_pat + gain + DELTA_MARGIN < alpha {
+            // Pre-play pruning in quiescence: SEE < 0 and delta pruning before clone + play_unchecked.
+            if !in_check && !mv.is_promotion() {
+                if !see_ge(pos, mv, 0) {
                     continue;
+                }
+                if alpha.abs() < MATE_THRESHOLD && !gives_direct_check(pos, mv) {
+                    let gain = captured_role(mv).map_or(0, piece_value) * delta_scale;
+                    if stand_pat + gain + delta_margin < alpha {
+                        continue;
+                    }
                 }
             }
 
-            let score = -self.quiescence(&child_pos, -beta, -alpha, ply + 1, is_pv);
+            let mut child_pos = pos.clone();
+            child_pos.play_unchecked(mv);
+            let child_hash = position_hash(&child_pos);
+            self.tt.prefetch(child_hash);
+            self.push_nnue_move(pos, mv);
+
+            let score = -self.quiescence(&child_pos, -beta, -alpha, ply + 1, is_pv, child_hash);
+
+            self.pop_nnue();
 
             if self.aborted {
                 return 0;
@@ -779,10 +1222,25 @@ impl SearchWorker {
         } else {
             TTFlag::Exact
         };
-        self.tt
-            .store(hash, best_move, 0, score_to_tt(best_score, ply), flag);
+        self.tt.store(
+            hash,
+            best_move,
+            0,
+            score_to_tt(best_score, ply),
+            eval_to_tt(stand_pat),
+            flag,
+        );
 
         best_score
+    }
+}
+
+#[inline]
+fn eval_to_tt(eval: i32) -> Option<i16> {
+    if eval == EVAL_NONE {
+        None
+    } else {
+        Some(eval.clamp(i32::from(i16::MIN) + 1, i32::from(i16::MAX)) as i16)
     }
 }
 
@@ -794,22 +1252,29 @@ fn has_non_pawn_material(pos: &Chess) -> bool {
 }
 
 #[inline]
-fn calculate_lmr_reduction(
-    depth: i32,
-    move_index: usize,
-    mv: &Move,
-    in_check: bool,
-    gives_check: bool,
-) -> i32 {
-    if depth < 3
-        || move_index < 4
-        || mv.is_capture()
-        || mv.is_promotion()
-        || in_check
-        || gives_check
-    {
-        0
-    } else {
-        1 + (move_index / 8) as i32
+fn has_promoting_pawn(pos: &Chess) -> bool {
+    let pre_promo_rank = match pos.turn() {
+        Color::White => Bitboard::from_rank(Rank::Seventh),
+        Color::Black => Bitboard::from_rank(Rank::Second),
+    };
+    (pos.board().pawns() & pos.us() & pre_promo_rank) != Bitboard::EMPTY
+}
+
+/// Fast pre-play check detection for direct checks on the destination square.
+#[inline]
+fn gives_direct_check(pos: &Chess, mv: &Move) -> bool {
+    let Some(them_king) = pos.board().king_of(!pos.turn()) else {
+        return false;
+    };
+    let to = mv.to();
+    let role = promotion_role(mv).unwrap_or_else(|| mv.role());
+    let occ = pos.board().occupied();
+    match role {
+        Role::Pawn => attacks::pawn_attacks(pos.turn(), to).contains(them_king),
+        Role::Knight => attacks::knight_attacks(to).contains(them_king),
+        Role::Bishop => attacks::bishop_attacks(to, occ).contains(them_king),
+        Role::Rook => attacks::rook_attacks(to, occ).contains(them_king),
+        Role::Queen => attacks::queen_attacks(to, occ).contains(them_king),
+        Role::King => false,
     }
 }

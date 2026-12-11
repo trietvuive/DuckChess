@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use duck_chess::engine::eval::EvalKind;
 use duck_chess::engine::position_hash;
 use duck_chess::engine::search::{
-    MATE_SCORE, MIN_HASH_MB, Score, SearchInfo, SearchLimits, Searcher,
+    MATE_SCORE, MIN_HASH_MB, Score, SearchInfo, SearchLimits, Searcher, see_ge,
 };
 use duck_chess::engine::tt::{PackedMove, TTFlag, TranspositionTable};
 use shakmaty::{CastlingMode, Chess, Color, Position, fen::Fen, uci::UciMove};
@@ -319,20 +320,31 @@ fn tt_handles_zero_size_zero_key_and_best_move_preservation() {
     let packed = PackedMove::from_move(&mv);
     assert!(packed.matches(&mv));
 
-    // Store and probe key 0.
-    tt.store(0, packed, 4, 42, TTFlag::Exact);
+    // Store and probe key 0 with cached static eval.
+    tt.store(0, packed, 4, 42, Some(135), TTFlag::Exact);
+    tt.prefetch(0);
     let entry = tt.probe(0).expect("key 0 entry");
     assert_eq!(entry.best_move, packed);
     assert_eq!(entry.depth, 4);
     assert_eq!(entry.score, 42);
+    assert_eq!(entry.static_eval, Some(135));
     assert_eq!(entry.flag, TTFlag::Exact);
 
-    // Storing a fail-low with PackedMove::NONE preserves the existing best move for the same key.
-    tt.store(0, PackedMove::NONE, 5, 10, TTFlag::UpperBound);
+    // Storing a fail-low with PackedMove::NONE and static_eval: None preserves both for same key.
+    tt.store(0, PackedMove::NONE, 5, 10, None, TTFlag::UpperBound);
     let updated = tt.probe(0).expect("updated entry");
     assert_eq!(updated.best_move, packed);
     assert_eq!(updated.depth, 5);
+    assert_eq!(updated.static_eval, Some(135));
     assert_eq!(updated.flag, TTFlag::UpperBound);
+
+    // Storing negative static eval and None sentinel clamping work accurately.
+    tt.store(1, packed, 3, -25, Some(-450), TTFlag::LowerBound);
+    assert_eq!(tt.probe(1).unwrap().static_eval, Some(-450));
+    tt.store(2, packed, 3, 0, None, TTFlag::Exact);
+    assert_eq!(tt.probe(2).unwrap().static_eval, None);
+    tt.store(3, packed, 3, 0, Some(i16::MIN), TTFlag::Exact);
+    assert_eq!(tt.probe(3).unwrap().static_eval, Some(i16::MIN + 1));
 
     // Advancing search generation drops stale entries from hashfull.
     tt.new_search();
@@ -340,6 +352,252 @@ fn tt_handles_zero_size_zero_key_and_best_move_preservation() {
 
     tt.clear();
     assert!(tt.probe(0).is_none());
+}
+
+#[test]
+fn packed_move_roundtrip_all_move_types() {
+    // Normal, capture, castling (K & Q), en passant, promotions (quiet & capture).
+    let cases = [
+        (
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "e2e4",
+        ),
+        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1g1"),
+        ("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "e1c1"),
+        ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"),
+        ("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8q"),
+        ("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8n"),
+    ];
+
+    for (fen, uci) in cases {
+        let pos = from_fen(fen);
+        let mv = uci_move(&pos, uci);
+        let packed = PackedMove::from_move(&mv);
+        assert_eq!(
+            packed.to_move(&pos),
+            Some(mv),
+            "PackedMove::to_move roundtrip failed for {uci} in {fen}"
+        );
+    }
+
+    // Illegal / hash-collision packed moves are rejected safely.
+    let start = Chess::default();
+    assert_eq!(PackedMove::NONE.to_move(&start), None);
+    let foreign_pos = from_fen("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    let promo = PackedMove::from_move(&uci_move(&foreign_pos, "a7b8q"));
+    assert_eq!(promo.to_move(&start), None);
+}
+
+#[test]
+fn see_winning_equal_losing_and_defended_chains() {
+    // Undefended queen capture: PxQ = +900.
+    let hanging_q = from_fen("4k3/8/8/3q4/4P3/8/8/4K3 w - - 0 1");
+    let pxq = uci_move(&hanging_q, "e4d5");
+    assert!(see_ge(&hanging_q, &pxq, 900));
+    assert!(!see_ge(&hanging_q, &pxq, 901));
+
+    // Equal pawn trade: PxP defended by pawn = 0.
+    let eq_p = from_fen("4k3/8/2p5/3p4/4P3/8/8/4K3 w - - 0 1");
+    let pxp = uci_move(&eq_p, "e4d5");
+    assert!(see_ge(&eq_p, &pxp, 0));
+    assert!(!see_ge(&eq_p, &pxp, 1));
+
+    // Losing capture: QxP defended by pawn = +100 - 900 = -800.
+    let qxp_pos = from_fen("4k3/8/2p5/3p4/8/8/3Q4/4K3 w - - 0 1");
+    let qxp = uci_move(&qxp_pos, "d2d5");
+    assert!(!see_ge(&qxp_pos, &qxp, 0));
+    assert!(see_ge(&qxp_pos, &qxp, -800));
+    assert!(!see_ge(&qxp_pos, &qxp, -799));
+
+    // Defended chain: QxR (+500), RxQ (-400), PxR (+100) => exact SEE = +100.
+    let chain = from_fen("3rk3/8/8/3r4/4P3/8/3Q4/4K3 w - - 0 1");
+    let qxr = uci_move(&chain, "d2d5");
+    assert!(see_ge(&chain, &qxr, 100));
+    assert!(!see_ge(&chain, &qxr, 101));
+
+    // Same chain with an extra black queen defending d5: QxR, RxQ, PxR, QxP => exact SEE = 0.
+    let chain_q = from_fen("3rk3/8/8/3r2q1/4P3/8/3Q4/4K3 w - - 0 1");
+    let qxr2 = uci_move(&chain_q, "d2d5");
+    assert!(see_ge(&chain_q, &qxr2, 0));
+    assert!(!see_ge(&chain_q, &qxr2, 1));
+}
+
+#[test]
+fn see_xray_batteries_king_legality_ep_and_promotions() {
+    // Orthogonal x-ray battery: White R on d2 + Q on d1 vs Black R on d5 defended by R on d8.
+    // RxR (+500), RxR (0), QxR (+500) => SEE = +500.
+    let ortho_xray = from_fen("3rk3/8/8/3r4/8/8/3R4/3QK3 w - - 0 1");
+    let rxr = uci_move(&ortho_xray, "d2d5");
+    assert!(see_ge(&ortho_xray, &rxr, 500));
+    assert!(!see_ge(&ortho_xray, &rxr, 501));
+
+    // Diagonal x-ray battery: White B on c4 + Q on b3 vs Black P on f7 defended by N on d8.
+    // Bxf7 (+100), Nxf7 (-230), Qxf7 (+90) => SEE = +90 (without x-ray Q it would be -230).
+    let diag_xray = from_fen("3n3k/5p2/8/8/2B5/1Q6/8/4K3 w - - 0 1");
+    let bxp = uci_move(&diag_xray, "c4f7");
+    assert!(see_ge(&diag_xray, &bxp, 90));
+    assert!(!see_ge(&diag_xray, &bxp, 91));
+
+    // Same diagonal battery with Black King on g8 defending f7:
+    // Bxf7 (+100), Nxf7 (-230), (Qxf7 would lose Q to Kxf7) => SEE = -230.
+    let diag_xray_king = from_fen("3n2k1/5p2/8/8/2B5/1Q6/8/4K3 w - - 0 1");
+    let bxp_king = uci_move(&diag_xray_king, "c4f7");
+    assert!(!see_ge(&diag_xray_king, &bxp_king, 0));
+    assert!(see_ge(&diag_xray_king, &bxp_king, -230));
+    assert!(!see_ge(&diag_xray_king, &bxp_king, -229));
+
+    // King legality: White QxP defended ONLY by Black King, while White R defends Q.
+    // Black King cannot legally recapture => SEE = +100.
+    let king_blocked = from_fen("4k3/4p3/8/8/4Q3/8/4R3/4K3 w - - 0 1");
+    let qxp_safe = uci_move(&king_blocked, "e4e7");
+    assert!(see_ge(&king_blocked, &qxp_safe, 100));
+    assert!(!see_ge(&king_blocked, &qxp_safe, 101));
+
+    // Without White Rook defending Q, Black King CAN recapture => SEE = -800.
+    let king_takes = from_fen("4k3/4p3/8/8/4Q3/8/8/4K3 w - - 0 1");
+    let qxp_unsafe = uci_move(&king_takes, "e4e7");
+    assert!(!see_ge(&king_takes, &qxp_unsafe, 0));
+    assert!(see_ge(&king_takes, &qxp_unsafe, -800));
+
+    // En passant capture uncovering a diagonal x-ray defender on d6? Even simpler:
+    // White pawn e5 takes d5 en passant onto d6, defended by Black pawn c7 => SEE = 0.
+    let ep_def = from_fen("4k3/2p5/8/3pP3/8/8/8/4K3 w - d6 0 1");
+    let ep_mv = uci_move(&ep_def, "e5d6");
+    assert!(see_ge(&ep_def, &ep_mv, 0));
+    assert!(!see_ge(&ep_def, &ep_mv, 1));
+
+    // Undefended en passant capture => SEE = +100.
+    let ep_free = from_fen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+    let ep_free_mv = uci_move(&ep_free, "e5d6");
+    assert!(see_ge(&ep_free, &ep_free_mv, 100));
+    assert!(!see_ge(&ep_free, &ep_free_mv, 101));
+
+    // En passant uncovering an orthogonal x-ray Rook on d1 behind the captured d5 pawn:
+    // e5xd6 (+100), c7xd6 (0), Rd1xd6 (+100) => SEE = +100.
+    let ep_xray = from_fen("4k3/2p5/8/3pP3/8/8/8/3RK3 w - d6 0 1");
+    let ep_xray_mv = uci_move(&ep_xray, "e5d6");
+    assert!(see_ge(&ep_xray, &ep_xray_mv, 100));
+    assert!(!see_ge(&ep_xray, &ep_xray_mv, 101));
+
+    // Quiet promotion undefended: +800 (Q - P).
+    let promo_free = from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    let a8q = uci_move(&promo_free, "a7a8q");
+    assert!(see_ge(&promo_free, &a8q, 800));
+    assert!(!see_ge(&promo_free, &a8q, 801));
+
+    // Quiet promotion defended by Rook: +800 - 900 = -100.
+    let promo_def = from_fen("3rk3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    let a8q_def = uci_move(&promo_def, "a7a8q");
+    assert!(!see_ge(&promo_def, &a8q_def, 0));
+    assert!(see_ge(&promo_def, &a8q_def, -100));
+    assert!(!see_ge(&promo_def, &a8q_def, -99));
+
+    // Capture-promotion (a7xb8=Q taking Knight, undefended): +320 + 800 = +1120.
+    let cap_promo = from_fen("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    let axb8q = uci_move(&cap_promo, "a7b8q");
+    assert!(see_ge(&cap_promo, &axb8q, 1120));
+    assert!(!see_ge(&cap_promo, &axb8q, 1121));
+}
+
+#[test]
+fn search_finds_mate_in_3_both_backends() {
+    // 1. Rxc8+ Rxc8 2. Re8+ Rxe8 3. Qxe8#
+    let pos = from_fen("r1r3k1/5ppp/8/8/Q7/8/5PPP/2R1R1K1 w - - 0 1");
+    for backend in EvalKind::ALL {
+        let mut s = Searcher::with_hash_mb(1);
+        s.set_eval_kind(backend);
+        let res = s.search_simple(
+            &pos,
+            &SearchLimits {
+                depth: Some(6),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            res.best_move,
+            Some(uci_move(&pos, "c1c8")),
+            "failed to find mate-in-3 with {backend}"
+        );
+        assert_eq!(
+            Score::from_raw(res.score),
+            Score::Mate(3),
+            "wrong mate score with {backend}"
+        );
+    }
+}
+
+#[test]
+fn search_stops_immediately_on_single_legal_move_and_respects_soft_time() {
+    // Black King on h8 has only one legal move: Kg8.
+    let forced_pos = from_fen("7k/4Q3/6K1/8/8/8/8/8 b - - 0 1");
+    assert_eq!(forced_pos.legal_moves().len(), 1);
+
+    let mut s = Searcher::with_hash_mb(1);
+    let start = std::time::Instant::now();
+    let res = s.search_simple(
+        &forced_pos,
+        &SearchLimits {
+            btime: Some(Duration::from_secs(30)),
+            ..Default::default()
+        },
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(res.best_move, Some(uci_move(&forced_pos, "h8g8")));
+    assert_eq!(res.depth, 1);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "single legal move took unexpectedly long: {elapsed:?}"
+    );
+
+    // Clock-based time control stops cleanly within budget.
+    let startpos = Chess::default();
+    let t0 = std::time::Instant::now();
+    let timed = s.search_simple(
+        &startpos,
+        &SearchLimits {
+            wtime: Some(Duration::from_millis(1500)),
+            ..Default::default()
+        },
+    );
+    let dt = t0.elapsed();
+    assert_legal(&startpos, &timed.best_move.expect("timed move"));
+    assert!(timed.depth >= 1);
+    assert!(
+        dt < Duration::from_millis(1200),
+        "soft/hard time limit exceeded unexpectedly: {dt:?}"
+    );
+}
+
+#[test]
+fn search_randomness_stays_fast_and_returns_legal_move() {
+    let pos = Chess::default();
+    let mut s0 = Searcher::with_hash_mb(1);
+    let base = s0.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+
+    let mut sr = Searcher::with_hash_mb(1);
+    sr.set_randomness(25);
+    let rand_res = sr.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    let mv = rand_res.best_move.expect("randomness move");
+    assert_legal(&pos, &mv);
+    assert_eq!(rand_res.depth, 4);
+    assert!(
+        rand_res.nodes < base.nodes.saturating_mul(6).max(5000),
+        "randomness search explored excessive nodes: {} vs base {}",
+        rand_res.nodes,
+        base.nodes
+    );
 }
 
 #[test]

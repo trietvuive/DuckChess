@@ -1,5 +1,5 @@
-//! Searcher: iterative deepening driver, aspiration windows, MultiPV, time management,
-//! randomness, and Lazy SMP coordination.
+//! Searcher: iterative deepening driver, aspiration windows, MultiPV, soft/hard
+//! time management, fast randomness, and Lazy SMP coordination.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +18,13 @@ use super::types::{
 };
 
 const MOVE_OVERHEAD_MS: u64 = 25;
+
+/// Soft and hard time limits for a single search.
+#[derive(Clone, Copy, Debug)]
+struct TimeBudget {
+    soft: Duration,
+    hard: Duration,
+}
 
 /// Stateful search engine holding transposition table and search configuration.
 pub struct Searcher {
@@ -103,7 +110,7 @@ impl Searcher {
         self.evaluator.evaluate(pos)
     }
 
-    /// Compute the per-move time allocation from UCI time controls, if any.
+    /// Compute the optimal per-move time allocation from UCI time controls, if any.
     #[must_use]
     pub fn calculate_time(limits: &SearchLimits, side: Color) -> Option<Duration> {
         if limits.infinite {
@@ -123,15 +130,56 @@ impl Searcher {
         }
         .unwrap_or(Duration::ZERO);
 
-        let moves_to_go = u64::from(limits.movestogo.unwrap_or(30).max(1));
+        let moves_to_go = u64::from(limits.movestogo.unwrap_or(28).max(1));
         let time_ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
         let inc_ms = u64::try_from(inc.as_millis()).unwrap_or(u64::MAX);
 
         let usable_ms = time_ms.saturating_sub(MOVE_OVERHEAD_MS).max(1);
-        let alloc_ms = (usable_ms / moves_to_go + inc_ms / 2)
+        let alloc_ms = (usable_ms / moves_to_go + (inc_ms * 3) / 4)
             .min(usable_ms / 2)
             .max(1);
         Some(Duration::from_millis(alloc_ms))
+    }
+
+    /// Compute `(soft, hard)` time limits from UCI time controls.
+    fn calculate_time_budget(
+        limits: &SearchLimits,
+        side: Color,
+        randomness: u32,
+    ) -> Option<TimeBudget> {
+        if limits.infinite {
+            return None;
+        }
+        if let Some(mt) = limits.movetime {
+            // Reserve a small tail for the final-depth randomness scout pass when enabled.
+            let soft = if randomness > 0 {
+                let ms = u64::try_from(mt.as_millis()).unwrap_or(u64::MAX);
+                Duration::from_millis(((ms * 75) / 100).max(1))
+            } else {
+                mt
+            };
+            return Some(TimeBudget { soft, hard: mt });
+        }
+
+        let time = match side {
+            Color::White => limits.wtime,
+            Color::Black => limits.btime,
+        }?;
+        let optimal = Self::calculate_time(limits, side)?;
+        let optimal_ms = u64::try_from(optimal.as_millis()).unwrap_or(u64::MAX);
+        let time_ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let usable_ms = time_ms.saturating_sub(MOVE_OVERHEAD_MS).max(1);
+
+        let soft_ms = ((optimal_ms * 55) / 100).max(1);
+        let hard_ms = optimal_ms
+            .saturating_mul(3)
+            .min((usable_ms * 75) / 100)
+            .max(optimal_ms);
+
+        Some(TimeBudget {
+            soft: Duration::from_millis(soft_ms),
+            hard: Duration::from_millis(hard_ms),
+        })
     }
 
     /// Convenience search wrapper with empty history, fresh stop flag, and no info callback.
@@ -179,24 +227,26 @@ impl Searcher {
         self.tt.new_search();
 
         let start_time = Instant::now();
-        let time_limit = Self::calculate_time(limits, pos.turn());
+        let time_budget = Self::calculate_time_budget(limits, pos.turn(), self.randomness);
+        let hard_limit = time_budget.map(|b| b.hard);
         let max_depth = limits.depth.map_or(MAX_DEPTH, |d| d.clamp(1, MAX_DEPTH));
         let root_hash = position_hash(pos);
         let internal_stop = Arc::new(AtomicBool::new(false));
         let global_nodes = Arc::new(AtomicU64::new(0));
 
-        let mut main_worker = SearchWorker::new(
+        let mut main_worker = Box::new(SearchWorker::new(
             Arc::clone(&self.tt),
             self.evaluator,
+            pos,
             history,
             root_hash,
             Arc::clone(&stop),
             Arc::clone(&internal_stop),
             start_time,
-            time_limit,
+            hard_limit,
             limits.nodes,
             Arc::clone(&global_nodes),
-        );
+        ));
 
         let num_helpers = self.num_threads.saturating_sub(1);
         if num_helpers == 0 {
@@ -206,6 +256,7 @@ impl Searcher {
                 &root_moves,
                 max_depth,
                 limits,
+                time_budget,
                 &mut on_info,
             )
         } else {
@@ -215,18 +266,19 @@ impl Searcher {
 
             std::thread::scope(|scope| {
                 for helper_idx in 0..num_helpers {
-                    let mut helper = SearchWorker::new(
+                    let mut helper = Box::new(SearchWorker::new(
                         Arc::clone(&tt),
                         evaluator,
+                        pos,
                         history,
                         root_hash,
                         Arc::clone(&stop),
                         Arc::clone(&internal_stop),
                         start_time,
-                        time_limit,
+                        hard_limit,
                         node_limit,
                         Arc::clone(&global_nodes),
-                    );
+                    ));
                     let helper_pos = pos.clone();
                     let helper_moves = root_moves.clone();
                     let thread_id = helper_idx + 1;
@@ -248,6 +300,7 @@ impl Searcher {
                     &root_moves,
                     max_depth,
                     limits,
+                    time_budget,
                     &mut on_info,
                 );
                 internal_stop.store(true, Ordering::Relaxed);
@@ -256,6 +309,7 @@ impl Searcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_main_iterative<F: FnMut(&SearchInfo)>(
         &self,
         worker: &mut SearchWorker,
@@ -263,6 +317,7 @@ impl Searcher {
         root_moves: &[Move],
         max_depth: u32,
         limits: &SearchLimits,
+        time_budget: Option<TimeBudget>,
         on_info: &mut F,
     ) -> SearchResult {
         let num_pvs = self.multi_pv.clamp(1, root_moves.len());
@@ -277,8 +332,9 @@ impl Searcher {
 
         let mut prev_scores: Vec<i32> = vec![0; num_pvs];
         let mut prev_moves: Vec<Option<Move>> = vec![None; num_pvs];
-        let mut prev_order: Vec<Move> = Vec::new();
-        let mut final_candidates: Vec<(Move, i32, Vec<Move>)> = Vec::new();
+        let mut prev_iter_best_move: Option<Move> = None;
+        let mut prev_iter_score: i32 = 0;
+        let mut stable_iters: u32 = 0;
 
         for depth in 1..=max_depth {
             // Allow depth 1 to complete unless externally stopped or node-capped.
@@ -288,169 +344,172 @@ impl Searcher {
             }
             worker.seldepth = 0;
 
-            if self.randomness > 0 {
-                let candidates = worker.search_root_candidates(
-                    pos,
-                    root_moves,
-                    depth as i32,
-                    self.randomness,
-                    num_pvs,
-                    &prev_order,
-                );
-                if worker.aborted || candidates.is_empty() {
-                    break;
-                }
+            let mut excluded: Vec<Move> = Vec::with_capacity(num_pvs);
+            let mut iter_lines: Vec<(Move, i32, Vec<Move>)> = Vec::with_capacity(num_pvs);
 
-                prev_order = candidates.iter().map(|c| c.mv.clone()).collect();
-                let top_score = candidates[0].score;
-                let top_pv = candidates[0].pv.clone();
-                let top_move = candidates[0].mv.clone();
+            for pv_idx in 0..num_pvs {
+                let prev_score = prev_scores[pv_idx];
+                let preferred = prev_moves[pv_idx].as_ref();
 
-                let elapsed = worker.start_time.elapsed();
-                let nodes = worker.total_nodes();
-                let nps = compute_nps(nodes, elapsed);
-                let hashfull = self.tt.hashfull();
-
-                for (idx, cand) in candidates.iter().take(num_pvs).enumerate() {
-                    let info = SearchInfo {
-                        depth,
-                        seldepth: worker.seldepth.max(depth),
-                        multipv: idx + 1,
-                        score: Score::from_raw(cand.score),
-                        nodes,
-                        nps,
-                        hashfull,
-                        time: elapsed,
-                        pv: cand.pv.clone(),
-                    };
-                    on_info(&info);
-                }
-
-                final_candidates = candidates
-                    .into_iter()
-                    .map(|c| (c.mv, c.score, c.pv))
-                    .collect();
-
-                best_result = SearchResult {
-                    best_move: Some(top_move),
-                    ponder_move: top_pv.get(1).cloned(),
-                    score: top_score,
-                    depth,
-                    nodes,
-                    pv: top_pv,
+                let mut delta = 50;
+                let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
+                    (
+                        (prev_score - delta).max(-INFINITY),
+                        (prev_score + delta).min(INFINITY),
+                    )
+                } else {
+                    (-INFINITY, INFINITY)
                 };
-            } else {
-                let mut excluded: Vec<Move> = Vec::with_capacity(num_pvs);
-                let mut iter_lines: Vec<(Move, i32, Vec<Move>)> = Vec::with_capacity(num_pvs);
 
-                for pv_idx in 0..num_pvs {
-                    let prev_score = prev_scores[pv_idx];
-                    let preferred = prev_moves[pv_idx].as_ref();
-
-                    let mut delta = 50;
-                    let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
-                        (
-                            (prev_score - delta).max(-INFINITY),
-                            (prev_score + delta).min(INFINITY),
-                        )
+                let outcome = loop {
+                    let out = worker.search_root(
+                        pos,
+                        root_moves,
+                        &excluded,
+                        depth as i32,
+                        Window { alpha, beta },
+                        preferred,
+                    );
+                    if worker.aborted {
+                        break None;
+                    }
+                    if out.score <= alpha && alpha > -INFINITY {
+                        beta = (alpha + beta) / 2;
+                        alpha = (alpha - delta).max(-INFINITY);
+                        delta = (delta * 2).min(INFINITY);
+                    } else if out.score >= beta && beta < INFINITY {
+                        beta = (beta + delta).min(INFINITY);
+                        delta = (delta * 2).min(INFINITY);
                     } else {
-                        (-INFINITY, INFINITY)
-                    };
-
-                    let outcome = loop {
-                        let out = worker.search_root(
-                            pos,
-                            root_moves,
-                            &excluded,
-                            depth as i32,
-                            Window { alpha, beta },
-                            preferred,
-                        );
-                        if worker.aborted {
-                            break None;
-                        }
-                        if out.score <= alpha && alpha > -INFINITY {
-                            beta = (alpha + beta) / 2;
-                            alpha = (alpha - delta).max(-INFINITY);
-                            delta = (delta * 2).min(INFINITY);
-                        } else if out.score >= beta && beta < INFINITY {
-                            beta = (beta + delta).min(INFINITY);
-                            delta = (delta * 2).min(INFINITY);
-                        } else {
-                            break Some(out);
-                        }
-                    };
-
-                    let Some(out) = outcome else {
-                        break;
-                    };
-                    let Some(mv) = out.best_move else {
-                        break;
-                    };
-
-                    prev_scores[pv_idx] = out.score;
-                    prev_moves[pv_idx] = Some(mv.clone());
-                    excluded.push(mv.clone());
-                    iter_lines.push((mv, out.score, out.pv));
-                }
-
-                if worker.aborted || iter_lines.len() < num_pvs {
-                    break;
-                }
-
-                iter_lines.sort_by_key(|a| std::cmp::Reverse(a.1));
-                let elapsed = worker.start_time.elapsed();
-                let nodes = worker.total_nodes();
-                let nps = compute_nps(nodes, elapsed);
-                let hashfull = self.tt.hashfull();
-
-                for (idx, (mv, score, pv)) in iter_lines.iter().enumerate() {
-                    prev_scores[idx] = *score;
-                    prev_moves[idx] = Some(mv.clone());
-                    let info = SearchInfo {
-                        depth,
-                        seldepth: worker.seldepth.max(depth),
-                        multipv: idx + 1,
-                        score: Score::from_raw(*score),
-                        nodes,
-                        nps,
-                        hashfull,
-                        time: elapsed,
-                        pv: pv.clone(),
-                    };
-                    on_info(&info);
-                }
-
-                let (top_move, top_score, top_pv) = iter_lines.remove(0);
-                best_result = SearchResult {
-                    best_move: Some(top_move),
-                    ponder_move: top_pv.get(1).cloned(),
-                    score: top_score,
-                    depth,
-                    nodes,
-                    pv: top_pv,
+                        break Some(out);
+                    }
                 };
+
+                let Some(out) = outcome else {
+                    break;
+                };
+                let Some(mv) = out.best_move else {
+                    break;
+                };
+
+                prev_scores[pv_idx] = out.score;
+                prev_moves[pv_idx] = Some(mv.clone());
+                excluded.push(mv.clone());
+                iter_lines.push((mv, out.score, out.pv));
             }
+
+            if worker.aborted || iter_lines.len() < num_pvs {
+                break;
+            }
+
+            iter_lines.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let elapsed = worker.start_time.elapsed();
+            let nodes = worker.total_nodes();
+            let nps = compute_nps(nodes, elapsed);
+            let hashfull = self.tt.hashfull();
+
+            for (idx, (mv, score, pv)) in iter_lines.iter().enumerate() {
+                prev_scores[idx] = *score;
+                prev_moves[idx] = Some(mv.clone());
+                let info = SearchInfo {
+                    depth,
+                    seldepth: worker.seldepth.max(depth),
+                    multipv: idx + 1,
+                    score: Score::from_raw(*score),
+                    nodes,
+                    nps,
+                    hashfull,
+                    time: elapsed,
+                    pv: pv.clone(),
+                };
+                on_info(&info);
+            }
+
+            let (top_move, top_score, top_pv) = iter_lines.remove(0);
+
+            let best_move_changed = depth >= 2 && prev_iter_best_move.as_ref() != Some(&top_move);
+            let score_drop = depth >= 2
+                && prev_iter_score.abs() < MATE_THRESHOLD
+                && top_score.abs() < MATE_THRESHOLD
+                && (prev_iter_score - top_score) >= 30 * worker.margin_scale;
+
+            if best_move_changed {
+                stable_iters = 0;
+            } else if depth >= 2 {
+                stable_iters += 1;
+            }
+            prev_iter_best_move = Some(top_move.clone());
+            prev_iter_score = top_score;
+
+            best_result = SearchResult {
+                best_move: Some(top_move),
+                ponder_move: top_pv.get(1).cloned(),
+                score: top_score,
+                depth,
+                nodes,
+                pv: top_pv,
+            };
 
             if should_stop_on_mate(best_result.score, depth, num_pvs, limits) {
                 break;
             }
+
+            // Stop immediately after depth 1 if only one legal move exists (timed/unrestricted games).
+            if root_moves.len() == 1
+                && limits.depth.is_none()
+                && limits.nodes.is_none()
+                && !limits.infinite
+                && limits.mate.is_none()
+            {
+                break;
+            }
+
+            // Soft time management: stop starting new iterations past soft limit,
+            // extending toward hard limit if the best move changed or score dropped.
+            if let Some(budget) = time_budget
+                && budget.soft < budget.hard
+            {
+                let effective_soft = if best_move_changed && score_drop {
+                    budget.soft.saturating_mul(2).min(budget.hard)
+                } else if best_move_changed || score_drop {
+                    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
+                    Duration::from_millis((soft_ms.saturating_mul(3)) / 2).min(budget.hard)
+                } else if stable_iters >= 4 && depth >= 6 && limits.movetime.is_none() {
+                    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
+                    Duration::from_millis(((soft_ms * 85) / 100).max(1))
+                } else {
+                    budget.soft
+                };
+
+                if elapsed >= effective_soft {
+                    break;
+                }
+            }
         }
 
-        // Apply randomness once on the final completed depth's candidate pool.
-        if self.randomness > 0 && !final_candidates.is_empty() {
-            let best_score = final_candidates[0].1;
-            let threshold = best_score.saturating_sub(self.randomness as i32);
-            let eligible: Vec<&(Move, i32, Vec<Move>)> = final_candidates
-                .iter()
-                .filter(|(_, s, _)| *s >= threshold)
-                .collect();
-            if !eligible.is_empty() {
-                let chosen = eligible[rand::random_range(0..eligible.len())];
-                best_result.best_move = Some(chosen.0.clone());
-                best_result.score = chosen.1;
-                best_result.ponder_move = chosen.2.get(1).cloned();
-                best_result.pv = chosen.2.clone();
+        // Apply fast randomness scout pass once at the final completed depth.
+        if self.randomness > 0
+            && best_result.depth >= 1
+            && root_moves.len() > 1
+            && !worker.aborted
+            && let Some(ref bm) = best_result.best_move
+        {
+            worker.allow_time_abort = true;
+            let candidates = worker.collect_random_candidates(
+                pos,
+                root_moves,
+                best_result.depth as i32,
+                bm,
+                best_result.score,
+                best_result.pv.clone(),
+                self.randomness,
+            );
+            if !candidates.is_empty() {
+                let chosen = &candidates[rand::random_range(0..candidates.len())];
+                best_result.best_move = Some(chosen.mv.clone());
+                best_result.score = chosen.score;
+                best_result.ponder_move = chosen.pv.get(1).cloned();
+                best_result.pv = chosen.pv.clone();
             }
         }
 

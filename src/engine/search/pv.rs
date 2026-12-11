@@ -1,46 +1,62 @@
-//! Triangular principal variation (PV) table.
+//! Flat, zero-allocation triangular principal variation (PV) table.
 //!
-//! Stores exact legal PV lines per ply during search so PV reporting and root
-//! move extraction never rely on fragile transposition table walks.
+//! Stores compact 2-byte [`PackedMove`] entries per ply during search so PV
+//! updates are simple stack copies with zero heap allocations. Exact [`Move`]
+//! vectors are materialized only when reporting completed root iterations.
 
-use shakmaty::Move;
+use shakmaty::{Chess, Move, Position};
+
+use crate::engine::tt::PackedMove;
 
 use super::types::MAX_PLY;
 
 pub(super) struct PvTable {
-    lines: Vec<Vec<Move>>,
+    table: [[PackedMove; MAX_PLY]; MAX_PLY + 1],
+    lengths: [usize; MAX_PLY + 1],
 }
 
 impl PvTable {
-    pub(super) fn new() -> Self {
-        let mut lines = Vec::with_capacity(MAX_PLY + 1);
-        for _ in 0..=MAX_PLY {
-            lines.push(Vec::with_capacity(MAX_PLY));
+    pub(super) const fn new() -> Self {
+        Self {
+            table: [[PackedMove::NONE; MAX_PLY]; MAX_PLY + 1],
+            lengths: [0; MAX_PLY + 1],
         }
-        Self { lines }
     }
 
     #[inline]
     pub(super) fn clear_ply(&mut self, ply: usize) {
-        if let Some(line) = self.lines.get_mut(ply) {
-            line.clear();
+        if ply <= MAX_PLY {
+            self.lengths[ply] = 0;
         }
     }
 
     /// Set the PV at `ply` to `[mv, ...pv[ply + 1]]`.
-    pub(super) fn update(&mut self, ply: usize, mv: &Move) {
-        if ply + 1 >= self.lines.len() {
+    #[inline]
+    pub(super) fn update(&mut self, ply: usize, mv: PackedMove) {
+        if ply >= MAX_PLY {
             return;
         }
-        let (head, tail) = self.lines.split_at_mut(ply + 1);
-        let cur = &mut head[ply];
-        let child = &tail[0];
-        cur.clear();
-        cur.push(mv.clone());
-        cur.extend_from_slice(child);
+        let child_len = self.lengths[ply + 1].min(MAX_PLY - 1);
+        self.table[ply][0] = mv;
+        if child_len > 0 {
+            let (head, tail) = self.table.split_at_mut(ply + 1);
+            head[ply][1..=child_len].copy_from_slice(&tail[0][..child_len]);
+        }
+        self.lengths[ply] = child_len + 1;
     }
 
-    pub(super) fn root_pv(&self) -> Vec<Move> {
-        self.lines[0].clone()
+    /// Reconstruct the legal root PV line starting from `root_pos`.
+    pub(super) fn root_pv(&self, root_pos: &Chess) -> Vec<Move> {
+        let len = self.lengths[0];
+        let mut out = Vec::with_capacity(len);
+        let mut cur = root_pos.clone();
+        for &packed in &self.table[0][..len] {
+            let Some(mv) = packed.to_move(&cur) else {
+                break;
+            };
+            cur.play_unchecked(&mv);
+            out.push(mv);
+        }
+        out
     }
 }
