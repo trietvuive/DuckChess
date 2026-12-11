@@ -7,7 +7,7 @@ engine:
   debug: false
   working_dir: ""
   protocol: "uci"
-  ponder: false
+  ponder: true
 
   polyglot:
     enabled: false
