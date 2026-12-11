@@ -48,11 +48,14 @@ engine:
     Hash: 128
     Eval: NNUE
     Randomness: 0
+    Move Overhead: 100
 
 abort_time: 30
 fake_think_time: false
 rate_limiting_delay: 0
-move_overhead: 2000
+# Subtracted by lichess-bot for Lichess HTTP/network latency before sending wtime/btime;
+# paired with engine UCI `Move Overhead: 100` for IPC/scheduling (1100ms total safety buffer).
+move_overhead: 1000
 max_takebacks_accepted: 0
 quit_after_all_games_finish: false
 
