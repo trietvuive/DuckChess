@@ -1,104 +1,262 @@
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU8, Ordering};
+//! Lockless, zero-`unsafe` transposition table using Hyatt XOR key verification.
 
-use shakmaty::Move;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use shakmaty::{Move, Role};
+
+/// Default transposition table size in megabytes.
+pub const DEFAULT_HASH_MB: usize = 64;
+/// Minimum transposition table size in megabytes.
+pub const MIN_HASH_MB: usize = 1;
+/// Maximum transposition table size in megabytes.
+pub const MAX_HASH_MB: usize = 4096;
+
+/// Score bound type stored in a transposition table entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum TTFlag {
-    Exact = 0,
-    LowerBound = 1,
-    UpperBound = 2,
+    Exact = 1,
+    LowerBound = 2,
+    UpperBound = 3,
 }
 
-#[derive(Clone)]
-pub struct TTEntry {
-    pub key: u64,
-    pub best_move: Option<Move>,
-    pub depth: i8,
-    pub score: i16,
-    pub flag: TTFlag,
-    pub age: u8,
-}
-
-impl TTEntry {
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            key: 0,
-            best_move: None,
-            depth: 0,
-            score: 0,
-            flag: TTFlag::Exact,
-            age: 0,
+impl TTFlag {
+    #[inline]
+    const fn from_bits(bits: u64) -> Option<Self> {
+        match bits {
+            1 => Some(Self::Exact),
+            2 => Some(Self::LowerBound),
+            3 => Some(Self::UpperBound),
+            _ => None,
         }
     }
 }
 
+/// Compact 16-bit move encoding: `from` (6 bits) | `to` (6 bits) | `promo` (3 bits).
+///
+/// `PackedMove::NONE` (`0`) represents no move; no legal move has `from == to == A1`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PackedMove(u16);
+
+impl PackedMove {
+    pub const NONE: Self = Self(0);
+
+    #[must_use]
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn from_raw(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    pub fn from_move(mv: &Move) -> Self {
+        let Some(from) = mv.from() else {
+            return Self::NONE;
+        };
+        let to = mv.to();
+        let promo: u16 = match mv {
+            Move::Normal {
+                promotion: Some(role),
+                ..
+            } => match role {
+                Role::Knight => 1,
+                Role::Bishop => 2,
+                Role::Rook => 3,
+                Role::Queen => 4,
+                Role::Pawn | Role::King => 0,
+            },
+            _ => 0,
+        };
+        Self((from as u16) | ((to as u16) << 6) | (promo << 12))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn matches(self, mv: &Move) -> bool {
+        !self.is_none() && Self::from_move(mv) == self
+    }
+}
+
+/// Decoded transposition table entry returned by [`TranspositionTable::probe`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TTEntry {
+    pub best_move: PackedMove,
+    pub depth: i8,
+    pub score: i16,
+    pub flag: TTFlag,
+}
+
+const FLAG_SHIFT: u32 = 40;
+const FLAG_MASK: u64 = 0x3;
+const AGE_SHIFT: u32 = 42;
+const AGE_MASK: u8 = 0x3F;
+
+#[inline]
+const fn pack_data(best_move: PackedMove, score: i16, depth: i8, flag: TTFlag, age: u8) -> u64 {
+    let mv_bits = best_move.raw() as u64;
+    let score_bits = (score as u16) as u64;
+    let depth_bits = (depth as u8) as u64;
+    let flag_bits = flag as u64;
+    let age_bits = (age & AGE_MASK) as u64;
+
+    mv_bits
+        | (score_bits << 16)
+        | (depth_bits << 32)
+        | (flag_bits << FLAG_SHIFT)
+        | (age_bits << AGE_SHIFT)
+}
+
+#[inline]
+const fn unpack_move(data: u64) -> PackedMove {
+    PackedMove::from_raw((data & 0xFFFF) as u16)
+}
+
+#[inline]
+const fn unpack_score(data: u64) -> i16 {
+    ((data >> 16) & 0xFFFF) as u16 as i16
+}
+
+#[inline]
+const fn unpack_depth(data: u64) -> i8 {
+    ((data >> 32) & 0xFF) as u8 as i8
+}
+
+#[inline]
+const fn unpack_flag(data: u64) -> Option<TTFlag> {
+    TTFlag::from_bits((data >> FLAG_SHIFT) & FLAG_MASK)
+}
+
+#[inline]
+const fn unpack_age(data: u64) -> u8 {
+    ((data >> AGE_SHIFT) as u8) & AGE_MASK
+}
+
+struct AtomicTTEntry {
+    /// Stores `full_key ^ data` for lockless tear detection.
+    key_xor: AtomicU64,
+    data: AtomicU64,
+}
+
+impl AtomicTTEntry {
+    const fn empty() -> Self {
+        Self {
+            key_xor: AtomicU64::new(0),
+            data: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Thread-safe, lockless transposition table shared across Lazy SMP search threads.
 pub struct TranspositionTable {
-    entries: UnsafeCell<Vec<TTEntry>>,
-    size: usize,
+    entries: Box<[AtomicTTEntry]>,
+    mask: usize,
+    size_mb: usize,
     age: AtomicU8,
 }
 
-// Safety: The TT uses a lockless design standard in chess engines. Concurrent
-// reads/writes to individual entries may produce torn data, but key verification
-// in `probe` detects corruption. Worst case is a TT miss or suboptimal search
-// decision — never memory unsafety, because all TTEntry fields are small,
-// stack-only types with no heap pointers.
-unsafe impl Sync for TranspositionTable {}
-unsafe impl Send for TranspositionTable {}
-
 impl TranspositionTable {
+    /// Allocate a transposition table sized to at most `size_mb` MB (clamped to
+    /// `MIN_HASH_MB..=MAX_HASH_MB`, rounded down to a power-of-two entry count).
     #[must_use]
     pub fn new(size_mb: usize) -> Self {
-        let entry_size = std::mem::size_of::<TTEntry>();
-        let num_entries = (size_mb * 1024 * 1024) / entry_size;
-        let size = num_entries.next_power_of_two() / 2;
+        let clamped_mb = size_mb.clamp(MIN_HASH_MB, MAX_HASH_MB);
+        let entry_size = std::mem::size_of::<AtomicTTEntry>();
+        let bytes = clamped_mb.saturating_mul(1024 * 1024);
+        let raw_entries = (bytes / entry_size).max(1);
+        let num_entries = 1usize << raw_entries.ilog2();
+        let entries: Vec<AtomicTTEntry> =
+            (0..num_entries).map(|_| AtomicTTEntry::empty()).collect();
+
         Self {
-            entries: UnsafeCell::new((0..size).map(|_| TTEntry::empty()).collect()),
-            size,
+            entries: entries.into_boxed_slice(),
+            mask: num_entries - 1,
+            size_mb: clamped_mb,
             age: AtomicU8::new(0),
         }
     }
 
+    #[must_use]
+    pub const fn size_mb(&self) -> usize {
+        self.size_mb
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     #[inline]
     const fn index(&self, key: u64) -> usize {
-        (key as usize) & (self.size - 1)
+        (key as usize) & self.mask
     }
 
+    #[must_use]
     pub fn probe(&self, key: u64) -> Option<TTEntry> {
-        let entries = unsafe { &*self.entries.get() };
-        let entry = &entries[self.index(key)];
-        if entry.key == key {
-            Some(entry.clone())
-        } else {
-            None
+        let slot = &self.entries[self.index(key)];
+        let data = slot.data.load(Ordering::Relaxed);
+        let key_xor = slot.key_xor.load(Ordering::Relaxed);
+
+        if (key_xor ^ data) != key {
+            return None;
         }
+        let flag = unpack_flag(data)?;
+
+        Some(TTEntry {
+            best_move: unpack_move(data),
+            depth: unpack_depth(data),
+            score: unpack_score(data),
+            flag,
+        })
     }
 
-    pub fn store(&self, key: u64, best_move: Option<Move>, depth: i8, score: i16, flag: TTFlag) {
-        let age = self.age.load(Ordering::Relaxed);
-        let idx = self.index(key);
-        let entries = unsafe { &mut *self.entries.get() };
-        let entry = &mut entries[idx];
-        let should_replace = entry.key == 0 || entry.age != age || depth >= entry.depth;
+    pub fn store(&self, key: u64, best_move: PackedMove, depth: i8, score: i16, flag: TTFlag) {
+        let age = self.age.load(Ordering::Relaxed) & AGE_MASK;
+        let slot = &self.entries[self.index(key)];
+
+        let prev_data = slot.data.load(Ordering::Relaxed);
+        let prev_key_xor = slot.key_xor.load(Ordering::Relaxed);
+        let prev_flag = unpack_flag(prev_data);
+        let same_key = prev_flag.is_some() && (prev_key_xor ^ prev_data) == key;
+
+        // Preserve any existing best move for the same position when storing a fail-low.
+        let final_move = if best_move.is_none() && same_key {
+            unpack_move(prev_data)
+        } else {
+            best_move
+        };
+
+        let should_replace = prev_flag.is_none()
+            || unpack_age(prev_data) != age
+            || flag == TTFlag::Exact
+            || depth >= unpack_depth(prev_data);
+
         if should_replace {
-            *entry = TTEntry {
-                key,
-                best_move,
-                depth,
-                score,
-                flag,
-                age,
-            };
+            let new_data = pack_data(final_move, score, depth, flag, age);
+            slot.key_xor.store(key ^ new_data, Ordering::Relaxed);
+            slot.data.store(new_data, Ordering::Relaxed);
         }
     }
 
     pub fn clear(&self) {
-        let entries = unsafe { &mut *self.entries.get() };
-        for entry in entries.iter_mut() {
-            *entry = TTEntry::empty();
+        for slot in &self.entries {
+            slot.key_xor.store(0, Ordering::Relaxed);
+            slot.data.store(0, Ordering::Relaxed);
         }
         self.age.store(0, Ordering::Relaxed);
     }
@@ -107,16 +265,27 @@ impl TranspositionTable {
         self.age.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn hashfull(&self) -> usize {
-        let entries = unsafe { &*self.entries.get() };
-        let sample_size = 1000.min(self.size);
-        let used = entries[..sample_size].iter().filter(|e| e.key != 0).count();
-        (used * 1000) / sample_size
+    /// Estimate table occupancy in permille (`0..=1000`) for the current search generation.
+    #[must_use]
+    pub fn hashfull(&self) -> u32 {
+        let age = self.age.load(Ordering::Relaxed) & AGE_MASK;
+        let sample_size = self.entries.len().min(1000);
+        if sample_size == 0 {
+            return 0;
+        }
+        let used = self.entries[..sample_size]
+            .iter()
+            .filter(|slot| {
+                let data = slot.data.load(Ordering::Relaxed);
+                unpack_flag(data).is_some() && unpack_age(data) == age
+            })
+            .count();
+        ((used * 1000) / sample_size) as u32
     }
 }
 
 impl Default for TranspositionTable {
     fn default() -> Self {
-        Self::new(2048)
+        Self::new(DEFAULT_HASH_MB)
     }
 }
