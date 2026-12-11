@@ -1,6 +1,6 @@
-use duck_chess::uci::UCI;
+use duck_chess::Uci;
 
 fn main() {
-    let mut uci = UCI::new();
+    let mut uci = Uci::new();
     uci.run();
 }
