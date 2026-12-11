@@ -1,6 +1,5 @@
 /target/
 **/*.rs.bk
-Cargo.lock
 
 .idea/
 .vscode/
@@ -10,7 +9,7 @@ Cargo.lock
 *.pdb
 *.exe
 
-# Python (if any scripts are added)
+# Python
 __pycache__/
 *.py[cod]
 
@@ -18,17 +17,19 @@ __pycache__/
 checkpoints/
 data/
 *.binpack
-*.npz
-*.pt
-*.nnue
+*.binpack.part
 
 # Opening books - ignore downloaded book files
-# Use git add -f to explicitly track books you want in the repo
+# Use `git add -f` to explicitly track books you want in the repo
 opening_books/*.epd
 opening_books/*.pgn
 
-# But track test fixtures
+# Track test fixtures
 !tests/fixtures/
+
+# Fastchess SPRT artifacts
+config.json
+fastchess.log
 
 # lichess-bot (cloned dependency)
 lichess-bot/
