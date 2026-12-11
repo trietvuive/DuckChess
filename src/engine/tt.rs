@@ -1,8 +1,8 @@
-//! Lockless, zero-`unsafe` transposition table using Hyatt XOR key verification.
+//! Lockless transposition table using Hyatt XOR key verification, static eval caching, and prefetch.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use shakmaty::{Move, Role};
+use shakmaty::{Chess, EnPassantMode, Move, Position, Role, Square};
 
 /// Default transposition table size in megabytes.
 pub const DEFAULT_HASH_MB: usize = 64;
@@ -86,6 +86,65 @@ impl PackedMove {
     pub fn matches(self, mv: &Move) -> bool {
         !self.is_none() && Self::from_move(mv) == self
     }
+
+    /// Reconstruct a legal [`Move`] in `pos` from this compact encoding, if valid.
+    #[must_use]
+    pub fn to_move(self, pos: &Chess) -> Option<Move> {
+        if self.is_none() {
+            return None;
+        }
+        let from = Square::new(u32::from(self.0 & 0x3F));
+        let to = Square::new(u32::from((self.0 >> 6) & 0x3F));
+        let promo_bits = (self.0 >> 12) & 0x7;
+
+        let board = pos.board();
+        let piece = board.piece_at(from)?;
+        if piece.color != pos.turn() {
+            return None;
+        }
+
+        let promotion = match promo_bits {
+            0 => None,
+            1 => Some(Role::Knight),
+            2 => Some(Role::Bishop),
+            3 => Some(Role::Rook),
+            4 => Some(Role::Queen),
+            _ => return None,
+        };
+
+        let mv = if piece.role == Role::King
+            && promotion.is_none()
+            && board
+                .piece_at(to)
+                .is_some_and(|p| p.color == piece.color && p.role == Role::Rook)
+        {
+            Move::Castle {
+                king: from,
+                rook: to,
+            }
+        } else if piece.role == Role::Pawn
+            && promotion.is_none()
+            && from.file() != to.file()
+            && pos.ep_square(EnPassantMode::Legal) == Some(to)
+        {
+            Move::EnPassant { from, to }
+        } else {
+            let capture = match board.piece_at(to) {
+                Some(target) if target.color == piece.color => return None,
+                Some(target) => Some(target.role),
+                None => None,
+            };
+            Move::Normal {
+                role: piece.role,
+                from,
+                capture,
+                to,
+                promotion,
+            }
+        };
+
+        pos.is_legal(&mv).then_some(mv)
+    }
 }
 
 /// Decoded transposition table entry returned by [`TranspositionTable::probe`].
@@ -94,6 +153,7 @@ pub struct TTEntry {
     pub best_move: PackedMove,
     pub depth: i8,
     pub score: i16,
+    pub static_eval: Option<i16>,
     pub flag: TTFlag,
 }
 
@@ -101,20 +161,41 @@ const FLAG_SHIFT: u32 = 40;
 const FLAG_MASK: u64 = 0x3;
 const AGE_SHIFT: u32 = 42;
 const AGE_MASK: u8 = 0x3F;
+const STATIC_EVAL_SHIFT: u32 = 48;
+const EVAL_NONE_SENTINEL: i16 = i16::MIN;
 
 #[inline]
-const fn pack_data(best_move: PackedMove, score: i16, depth: i8, flag: TTFlag, age: u8) -> u64 {
+const fn pack_data(
+    best_move: PackedMove,
+    score: i16,
+    static_eval: Option<i16>,
+    depth: i8,
+    flag: TTFlag,
+    age: u8,
+) -> u64 {
     let mv_bits = best_move.raw() as u64;
     let score_bits = (score as u16) as u64;
     let depth_bits = (depth as u8) as u64;
     let flag_bits = flag as u64;
     let age_bits = (age & AGE_MASK) as u64;
+    let eval_raw = match static_eval {
+        Some(v) => {
+            if v == EVAL_NONE_SENTINEL {
+                EVAL_NONE_SENTINEL + 1
+            } else {
+                v
+            }
+        }
+        None => EVAL_NONE_SENTINEL,
+    };
+    let eval_bits = (eval_raw as u16) as u64;
 
     mv_bits
         | (score_bits << 16)
         | (depth_bits << 32)
         | (flag_bits << FLAG_SHIFT)
         | (age_bits << AGE_SHIFT)
+        | (eval_bits << STATIC_EVAL_SHIFT)
 }
 
 #[inline]
@@ -142,11 +223,23 @@ const fn unpack_age(data: u64) -> u8 {
     ((data >> AGE_SHIFT) as u8) & AGE_MASK
 }
 
+#[inline]
+const fn unpack_static_eval(data: u64) -> Option<i16> {
+    let raw = ((data >> STATIC_EVAL_SHIFT) & 0xFFFF) as u16 as i16;
+    if raw == EVAL_NONE_SENTINEL {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
 struct AtomicTTEntry {
     /// Stores `full_key ^ data` for lockless tear detection.
     key_xor: AtomicU64,
     data: AtomicU64,
 }
+
+const _: () = assert!(std::mem::size_of::<AtomicTTEntry>() == 16);
 
 impl AtomicTTEntry {
     const fn empty() -> Self {
@@ -206,6 +299,24 @@ impl TranspositionTable {
         (key as usize) & self.mask
     }
 
+    /// Hint the CPU to prefetch the cache line holding `key` into L1 cache.
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let ptr = std::ptr::from_ref(&self.entries[self.index(key)]).cast::<i8>();
+            // SAFETY: `ptr` points to a valid entry in `self.entries`; `_mm_prefetch` is a
+            // read-only hardware cache hint with no observable memory side effect.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch(ptr, core::arch::x86_64::_MM_HINT_T0);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = key;
+        }
+    }
+
     #[must_use]
     pub fn probe(&self, key: u64) -> Option<TTEntry> {
         let slot = &self.entries[self.index(key)];
@@ -221,11 +332,20 @@ impl TranspositionTable {
             best_move: unpack_move(data),
             depth: unpack_depth(data),
             score: unpack_score(data),
+            static_eval: unpack_static_eval(data),
             flag,
         })
     }
 
-    pub fn store(&self, key: u64, best_move: PackedMove, depth: i8, score: i16, flag: TTFlag) {
+    pub fn store(
+        &self,
+        key: u64,
+        best_move: PackedMove,
+        depth: i8,
+        score: i16,
+        static_eval: Option<i16>,
+        flag: TTFlag,
+    ) {
         let age = self.age.load(Ordering::Relaxed) & AGE_MASK;
         let slot = &self.entries[self.index(key)];
 
@@ -234,11 +354,16 @@ impl TranspositionTable {
         let prev_flag = unpack_flag(prev_data);
         let same_key = prev_flag.is_some() && (prev_key_xor ^ prev_data) == key;
 
-        // Preserve any existing best move for the same position when storing a fail-low.
+        // Preserve any existing best move or static eval for the same position when omitted.
         let final_move = if best_move.is_none() && same_key {
             unpack_move(prev_data)
         } else {
             best_move
+        };
+        let final_static_eval = if static_eval.is_none() && same_key {
+            unpack_static_eval(prev_data)
+        } else {
+            static_eval
         };
 
         let should_replace = prev_flag.is_none()
@@ -247,7 +372,7 @@ impl TranspositionTable {
             || depth >= unpack_depth(prev_data);
 
         if should_replace {
-            let new_data = pack_data(final_move, score, depth, flag, age);
+            let new_data = pack_data(final_move, score, final_static_eval, depth, flag, age);
             slot.key_xor.store(key ^ new_data, Ordering::Relaxed);
             slot.data.store(new_data, Ordering::Relaxed);
         }
