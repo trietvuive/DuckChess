@@ -18,7 +18,7 @@ engine:
     resign_for_egtb_minus_two: true
     resign_moves: 5
     offer_draw_enabled: true
-    offer_draw_score: 0
+    offer_draw_score: 15
     offer_draw_for_egtb_zero: true
     offer_draw_moves: 10
     offer_draw_pieces: 10
@@ -33,7 +33,12 @@ engine:
     lichess_opening_explorer:
       enabled: false
     online_egtb:
-      enabled: false
+      enabled: true
+      min_time: 20
+      max_time: 10800
+      max_pieces: 7
+      source: "lichess"
+      move_quality: "best"
 
   lichess_bot_tbs:
     syzygy:
