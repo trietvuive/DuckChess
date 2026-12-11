@@ -1,65 +1,64 @@
-//! Classical material + mobility evaluation (centipawns, side to move).
+//! Classical material, mobility, and tempo evaluation (centipawns, side to move).
 
-use shakmaty::{Bitboard, Chess, Color, Position, Role, Square, attacks};
+use shakmaty::{Board, Chess, Color, Position, Role, attacks};
 
-use super::common::stm_from_white_pov;
+use super::piece_value;
 
-const MOBILITY_ROLES: [(Role, i32); 4] = [
-    (Role::Knight, 4),
-    (Role::Bishop, 5),
-    (Role::Rook, 2),
-    (Role::Queen, 1),
-];
+/// Tempo bonus for the side to move (centipawns), applied only to classical evaluation.
+pub const TEMPO_CP: i32 = 18;
 
-#[inline]
-const fn piece_value(role: Role) -> i32 {
-    match role {
-        Role::Pawn => 100,
-        Role::Knight => 320,
-        Role::Bishop => 330,
-        Role::Rook => 500,
-        Role::Queen => 900,
-        Role::King => 0,
+fn material_balance(board: &Board) -> i32 {
+    let white = board.by_color(Color::White);
+    let black = board.by_color(Color::Black);
+    let mut score = 0;
+
+    for role in [
+        Role::Pawn,
+        Role::Knight,
+        Role::Bishop,
+        Role::Rook,
+        Role::Queen,
+    ] {
+        let pieces = board.by_role(role);
+        let diff = (pieces & white).count() as i32 - (pieces & black).count() as i32;
+        score += diff * piece_value(role);
     }
-}
 
-/// Mobility score for one side: sum of (weight × reachable squares) for each piece.
-/// Reachable squares exclude squares occupied by friendly pieces.
-fn mobility(pos: &Chess, color: Color) -> i32 {
-    let board = pos.board();
-    let occupied = board.occupied();
-    let friendly = board.by_color(color);
-    let mut score = 0i32;
-
-    for &(role, weight) in &MOBILITY_ROLES {
-        let pieces = board.by_role(role) & friendly;
-        for sq in pieces {
-            let att = match role {
-                Role::Knight => attacks::knight_attacks(sq),
-                Role::Bishop => attacks::bishop_attacks(sq, occupied),
-                Role::Rook => attacks::rook_attacks(sq, occupied),
-                Role::Queen => attacks::queen_attacks(sq, occupied),
-                _ => Bitboard::EMPTY,
-            };
-            score += weight * (att & !friendly).count() as i32;
-        }
-    }
     score
 }
 
-/// Material + mobility in centipawns from the **side to move** perspective, **before** shared
-/// [`super::common::finalize_leaf`] (no tempo).
-pub(super) fn raw_stm_material(pos: &Chess) -> i32 {
-    let board = pos.board();
-    let mut white_pov = 0i32;
-    for sq in Square::ALL {
-        if let Some(piece) = board.piece_at(sq) {
-            let v = piece_value(piece.role);
-            white_pov += if piece.color == Color::White { v } else { -v };
-        }
+/// Mobility score for one side: sum of `(weight * reachable_squares)` for non-pawn, non-king pieces.
+fn mobility(board: &Board, color: Color) -> i32 {
+    let occupied = board.occupied();
+    let friendly = board.by_color(color);
+    let non_friendly = !friendly;
+    let mut score = 0;
+
+    for sq in board.knights() & friendly {
+        score += 4 * (attacks::knight_attacks(sq) & non_friendly).count() as i32;
+    }
+    for sq in board.bishops() & friendly {
+        score += 5 * (attacks::bishop_attacks(sq, occupied) & non_friendly).count() as i32;
+    }
+    for sq in board.rooks() & friendly {
+        score += 2 * (attacks::rook_attacks(sq, occupied) & non_friendly).count() as i32;
+    }
+    for sq in board.queens() & friendly {
+        score += (attacks::queen_attacks(sq, occupied) & non_friendly).count() as i32;
     }
 
-    white_pov += mobility(pos, Color::White) - mobility(pos, Color::Black);
+    score
+}
 
-    stm_from_white_pov(white_pov, pos.turn())
+/// Material + mobility + tempo in centipawns from the side-to-move perspective.
+#[must_use]
+pub fn evaluate(pos: &Chess) -> i32 {
+    let board = pos.board();
+    let white_pov =
+        material_balance(board) + mobility(board, Color::White) - mobility(board, Color::Black);
+    let stm = match pos.turn() {
+        Color::White => white_pov,
+        Color::Black => -white_pov,
+    };
+    stm + TEMPO_CP
 }
