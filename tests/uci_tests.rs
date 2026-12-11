@@ -110,6 +110,7 @@ fn uci_handshake_and_defaults() {
     assert_eq!(uci.hash_mb(), DEFAULT_HASH_MB);
     assert_eq!(uci.move_overhead_ms(), DEFAULT_MOVE_OVERHEAD_MS);
     assert_eq!(uci.eval_kind(), EvalKind::Nnue);
+    assert!(!uci.ponder());
     assert_eq!(uci.position().legal_moves().len(), 20);
     assert_eq!(uci.history(), &[position_hash(&Chess::default())]);
 
@@ -125,6 +126,7 @@ fn uci_handshake_and_defaults() {
     assert!(out.contains(&format!(
         "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min {MIN_MOVE_OVERHEAD_MS} max {MAX_MOVE_OVERHEAD_MS}"
     )));
+    assert!(out.contains("option name Ponder type check default false"));
     assert!(out.contains("uciok"));
     assert!(out.contains("readyok"));
 }
@@ -204,11 +206,20 @@ fn setoption_clamping_and_eval_and_book() {
         &mut uci,
         "setoption name Move Overhead value 250\n\
          setoption name Move Overhead value not_a_number\n\
+         setoption name Ponder value true\n\
+         setoption name Ponder value invalid_bool\n\
          quit\n",
     );
     assert_eq!(uci.move_overhead_ms(), 250);
-    run_script(&mut uci, "setoption name move_overhead value -42\nquit\n");
+    assert!(uci.ponder());
+    run_script(
+        &mut uci,
+        "setoption name move_overhead value -42\n\
+         setoption name Ponder value false\n\
+         quit\n",
+    );
     assert_eq!(uci.move_overhead_ms(), MIN_MOVE_OVERHEAD_MS);
+    assert!(!uci.ponder());
 
     // Switch back to NNUE, enable book, and verify book probe plays a legal move immediately.
     let book_script = format!(
@@ -351,6 +362,242 @@ fn quit_during_go_infinite_exits_promptly() {
 
     // Note: intentionally keep `in_tx` alive until after join so EOF cannot mask a stuck `quit`!
     handle.join().expect("quit during search must exit cleanly");
+    drop(in_tx);
+}
+
+#[test]
+fn go_ponder_miss_holds_bestmove_until_stop() {
+    let (in_tx, chan_reader) = ChannelReader::new();
+    let (chan_writer, out_rx) = ChannelWriter::new();
+
+    let handle = std::thread::spawn(move || {
+        let mut uci = Uci::with_hash_mb(1);
+        uci.run_with_io(BufReader::new(chan_reader), chan_writer);
+    });
+
+    in_tx.send("position startpos".to_string()).unwrap();
+    in_tx
+        .send("go ponder wtime 5000 btime 5000".to_string())
+        .unwrap();
+
+    // Wait for at least one info depth line; bestmove must not arrive before `stop`.
+    let mut saw_info = false;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        assert!(
+            !line.starts_with("bestmove"),
+            "go ponder must not emit bestmove before stop/ponderhit; got: {line}"
+        );
+        if line.starts_with("info depth ") {
+            saw_info = true;
+            break;
+        }
+    }
+    assert!(saw_info, "expected info depth during go ponder");
+
+    // Verify engine stays responsive (`isready`) and still holds bestmove.
+    in_tx.send("isready".to_string()).unwrap();
+    let mut saw_readyok = false;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        assert!(
+            !line.starts_with("bestmove"),
+            "go ponder emitted bestmove prematurely: {line}"
+        );
+        if line == "readyok" {
+            saw_readyok = true;
+            break;
+        }
+    }
+    assert!(saw_readyok, "expected readyok while pondering");
+
+    // Ponder miss: `stop` terminates search and emits a legal bestmove promptly.
+    in_tx.send("stop".to_string()).unwrap();
+    let mut bestmove_line = None;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        if line.starts_with("bestmove ") {
+            bestmove_line = Some(line);
+            break;
+        }
+    }
+    let bm = bestmove_line.expect("expected bestmove after stop");
+    let mv_str = bm.split_whitespace().nth(1).unwrap();
+    let start = Chess::default();
+    assert!(
+        mv_str
+            .parse::<shakmaty::uci::UciMove>()
+            .ok()
+            .and_then(|u| u.to_move(&start).ok())
+            .is_some(),
+        "ponder miss returned illegal move: {bm}"
+    );
+
+    in_tx.send("quit".to_string()).unwrap();
+    handle.join().expect("uci thread exited cleanly");
+    drop(in_tx);
+}
+
+#[test]
+fn go_ponder_seamless_ponderhit_activates_clock_and_finishes_automatically() {
+    let (in_tx, chan_reader) = ChannelReader::new();
+    let (chan_writer, out_rx) = ChannelWriter::new();
+
+    let handle = std::thread::spawn(move || {
+        let mut uci = Uci::with_hash_mb(1);
+        uci.run_with_io(BufReader::new(chan_reader), chan_writer);
+    });
+
+    // wtime=400ms (with 100ms Move Overhead -> hard limit ~12ms once hit).
+    in_tx.send("position startpos".to_string()).unwrap();
+    in_tx
+        .send("go ponder wtime 400 btime 400".to_string())
+        .unwrap();
+
+    // Wait for search to produce depth info while pondering.
+    let mut saw_info = false;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        assert!(
+            !line.starts_with("bestmove"),
+            "go ponder emitted bestmove before ponderhit: {line}"
+        );
+        if line.starts_with("info depth ") {
+            saw_info = true;
+            break;
+        }
+    }
+    assert!(saw_info, "expected info depth while pondering");
+
+    // Wait well past the 12ms post-hit hard limit to verify time limits stay suspended while pondering.
+    let deadline = std::time::Instant::now() + Duration::from_millis(60);
+    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+        if let Ok(line) = out_rx.recv_timeout(rem) {
+            assert!(
+                !line.starts_with("bestmove"),
+                "time limit fired before ponderhit: {line}"
+            );
+        }
+    }
+
+    // Send `ponderhit` WITHOUT `stop`: search must activate its clock and emit bestmove automatically.
+    in_tx.send("ponderhit".to_string()).unwrap();
+    let mut bestmove_line = None;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        if line.starts_with("bestmove ") {
+            bestmove_line = Some(line);
+            break;
+        }
+    }
+    let bm = bestmove_line.expect("expected automatic bestmove after ponderhit");
+    let mv_str = bm.split_whitespace().nth(1).unwrap();
+    let start = Chess::default();
+    assert!(
+        mv_str
+            .parse::<shakmaty::uci::UciMove>()
+            .ok()
+            .and_then(|u| u.to_move(&start).ok())
+            .is_some(),
+        "seamless ponderhit returned illegal move: {bm}"
+    );
+
+    in_tx.send("quit".to_string()).unwrap();
+    handle.join().expect("uci thread exited cleanly");
+    drop(in_tx);
+}
+
+#[test]
+fn go_ponder_early_finish_holds_bestmove_until_ponderhit() {
+    let (in_tx, chan_reader) = ChannelReader::new();
+    let (chan_writer, out_rx) = ChannelWriter::new();
+
+    let handle = std::thread::spawn(move || {
+        let mut uci = Uci::with_hash_mb(1);
+        uci.run_with_io(BufReader::new(chan_reader), chan_writer);
+    });
+
+    in_tx.send("position startpos".to_string()).unwrap();
+    in_tx.send("go ponder depth 2".to_string()).unwrap();
+
+    // Wait for depth 2 to complete, then probe `isready` to ensure bestmove is held.
+    let mut saw_depth_2 = false;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        assert!(
+            !line.starts_with("bestmove"),
+            "go ponder depth 2 emitted bestmove before ponderhit: {line}"
+        );
+        if line.starts_with("info depth 2 ") {
+            saw_depth_2 = true;
+            break;
+        }
+    }
+    assert!(saw_depth_2, "expected depth 2 info");
+
+    // Allow the depth-2 search thread to send SearchDone and confirm bestmove stays buffered.
+    std::thread::sleep(Duration::from_millis(30));
+    in_tx.send("isready".to_string()).unwrap();
+    let mut saw_readyok = false;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        assert!(
+            !line.starts_with("bestmove"),
+            "buffered early-finish bestmove leaked before ponderhit: {line}"
+        );
+        if line == "readyok" {
+            saw_readyok = true;
+            break;
+        }
+    }
+    assert!(saw_readyok, "expected readyok while holding bestmove");
+
+    // Sending `ponderhit` must release the buffered bestmove immediately.
+    let hit_at = std::time::Instant::now();
+    in_tx.send("ponderhit".to_string()).unwrap();
+    let mut bestmove_line = None;
+    while let Ok(line) = out_rx.recv_timeout(Duration::from_secs(5)) {
+        if line.starts_with("bestmove ") {
+            bestmove_line = Some(line);
+            break;
+        }
+    }
+    let bm = bestmove_line.expect("expected immediate bestmove after ponderhit");
+    assert!(
+        hit_at.elapsed() < Duration::from_millis(500),
+        "buffered bestmove took too long after ponderhit: {:?}",
+        hit_at.elapsed()
+    );
+    let mv_str = bm.split_whitespace().nth(1).unwrap();
+    let start = Chess::default();
+    assert!(
+        mv_str
+            .parse::<shakmaty::uci::UciMove>()
+            .ok()
+            .and_then(|u| u.to_move(&start).ok())
+            .is_some(),
+        "early-finish ponderhit returned illegal move: {bm}"
+    );
+
+    in_tx.send("quit".to_string()).unwrap();
+    handle.join().expect("uci thread exited cleanly");
+    drop(in_tx);
+}
+
+#[test]
+fn quit_during_go_ponder_exits_promptly() {
+    let (in_tx, chan_reader) = ChannelReader::new();
+    let (chan_writer, _out_rx) = ChannelWriter::new();
+
+    let handle = std::thread::spawn(move || {
+        let mut uci = Uci::with_hash_mb(1);
+        uci.run_with_io(BufReader::new(chan_reader), chan_writer);
+    });
+
+    in_tx.send("position startpos".to_string()).unwrap();
+    in_tx
+        .send("go ponder wtime 5000 btime 5000".to_string())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    in_tx.send("quit".to_string()).unwrap();
+
+    // Keep `in_tx` alive until after join so EOF cannot mask a stuck `quit`.
+    handle
+        .join()
+        .expect("quit during go ponder must exit cleanly");
     drop(in_tx);
 }
 

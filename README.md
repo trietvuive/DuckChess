@@ -44,10 +44,11 @@ DuckChess works with any UCI-compatible chess GUI (such as En Croissant or [Pawn
 | `BookPath` | string | `<empty>` | file path | Path to a `.pgn` or `.epd` opening book |
 | `Randomness` | spin | `0` | `0` – `1000` | Centipawn window for randomized root move selection |
 | `Move Overhead` | spin | `100` | `0` – `5000` | Time safety buffer in milliseconds for GUI/network lag |
+| `Ponder` | check | `false` | `true` / `false` | Enable pondering during the opponent's turn |
 
 ### Debug Commands
 
-In addition to standard UCI commands (`uci`, `isready`, `setoption`, `ucinewgame`, `position`, `go`, `stop`, `debug`, `quit`), the interactive prompt supports:
+In addition to standard UCI commands (`uci`, `isready`, `setoption`, `ucinewgame`, `position`, `go`, `stop`, `ponderhit`, `debug`, `quit`), the interactive prompt supports:
 
 - `d` / `display` — print the current ASCII board, FEN, and Zobrist hash
 - `eval` — print the static evaluation of the current position

@@ -8,7 +8,7 @@ use duck_chess::engine::eval::EvalKind;
 use duck_chess::engine::position_hash;
 use duck_chess::engine::search::{
     DEFAULT_MOVE_OVERHEAD_MS, MATE_SCORE, MAX_MOVE_OVERHEAD_MS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS,
-    Score, SearchInfo, SearchLimits, Searcher, see_ge,
+    PonderControl, Score, SearchInfo, SearchLimits, Searcher, see_ge,
 };
 use duck_chess::engine::tt::{PackedMove, TTFlag, TranspositionTable};
 use shakmaty::{CastlingMode, Chess, Color, Position, fen::Fen, uci::UciMove};
@@ -1036,5 +1036,113 @@ fn search_tt_guard_respects_high_halfmove_clock() {
         "KRvK at halfmoves=98 must not reuse stale low-halfmove TT score (got {} vs low_hm {})",
         high_res.score,
         low_res.score,
+    );
+}
+
+#[test]
+fn search_populates_ponder_move_from_pv_and_tt_fallback() {
+    let pos = Chess::default();
+    let mut s = Searcher::with_hash_mb(4);
+
+    // Multi-ply search populates a legal ponder_move from PV (and warms child TT entries).
+    let deep = s.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    let bm = deep.best_move.expect("expected depth-4 best move");
+    assert_legal(&pos, &bm);
+    let pm = deep
+        .ponder_move
+        .expect("expected ponder_move from depth-4 search");
+    let after_bm = pos.clone().play(&bm).unwrap();
+    assert_legal(&after_bm, &pm);
+
+    // Depth-1 search of `bm` produces a 1-move PV (`pv.len() == 1`), so `ponder_move`
+    // must be recovered from the warm TT entry for `after_bm`.
+    let shallow = s.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(1),
+            searchmoves: vec![bm.clone()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(shallow.best_move, Some(bm));
+    assert_eq!(
+        shallow.pv.len(),
+        1,
+        "depth-1 quiet search should have a 1-move PV so TT fallback is exercised"
+    );
+    let recovered = shallow
+        .ponder_move
+        .expect("expected TT fallback to populate ponder_move");
+    assert_legal(&after_bm, &recovered);
+}
+
+#[test]
+fn search_with_ponder_suspends_clock_until_hit_including_emergency_and_smp() {
+    let pos = Chess::default();
+
+    // 1. Emergency low-clock ponder: deepens past depth 1 while pondering, then stops
+    //    immediately on `ponder_control.hit()`.
+    let mut s_emg = Searcher::with_hash_mb(1);
+    let stop_emg = Arc::new(AtomicBool::new(false));
+    let ponder_emg = Arc::new(PonderControl::new());
+    let hit_trigger = Arc::clone(&ponder_emg);
+
+    let res_emg = s_emg.search_with_ponder(
+        &pos,
+        &[],
+        &SearchLimits {
+            wtime: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        stop_emg,
+        Some(ponder_emg),
+        |info| {
+            if info.depth >= 3 && !hit_trigger.is_hit() {
+                hit_trigger.hit();
+            }
+        },
+    );
+    assert_legal(&pos, &res_emg.best_move.expect("emergency ponder move"));
+    assert!(
+        res_emg.depth >= 3,
+        "expected ponder search to deepen past depth 1 before hit, got depth {}",
+        res_emg.depth
+    );
+
+    // 2. Multithreaded timed ponderhit: deepens while pondering, then finishes within budget after hit.
+    let mut s_smp = Searcher::with_hash_mb(1);
+    s_smp.set_threads(2);
+    let stop_smp = Arc::new(AtomicBool::new(false));
+    let ponder_smp = Arc::new(PonderControl::new());
+    let hit_smp = Arc::clone(&ponder_smp);
+
+    let res_smp = s_smp.search_with_ponder(
+        &pos,
+        &[],
+        &SearchLimits {
+            wtime: Some(Duration::from_millis(600)),
+            ..Default::default()
+        },
+        stop_smp,
+        Some(ponder_smp),
+        |info| {
+            if info.depth >= 3 && !hit_smp.is_hit() {
+                hit_smp.hit();
+            }
+        },
+    );
+    let hit_at = hit_smp.hit_time().expect("ponderhit should have fired");
+    assert_legal(&pos, &res_smp.best_move.expect("smp ponder move"));
+    assert!(res_smp.depth >= 3);
+    assert!(
+        hit_at.elapsed() < Duration::from_millis(500),
+        "multithreaded ponderhit overshot post-hit budget: {:?}",
+        hit_at.elapsed()
     );
 }

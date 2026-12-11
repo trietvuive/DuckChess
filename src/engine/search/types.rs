@@ -1,7 +1,8 @@
 //! Search limits, score formatting, search info/results, and shared constants.
 
 use std::fmt;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use shakmaty::{CastlingMode, Move};
 
@@ -18,6 +19,45 @@ pub const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
 pub(super) const INFINITY: i32 = 30_000;
 pub(super) const MATE_THRESHOLD: i32 = MATE_SCORE - MAX_PLY as i32;
 pub(super) const DRAW_SCORE: i32 = 0;
+
+/// Lock-free state for UCI pondering (`go ponder` -> `ponderhit`).
+///
+/// While pondering (before [`Self::hit`] is called), time limits remain suspended
+/// so the engine keeps searching on the opponent's clock. Once [`Self::hit`]
+/// records the hit timestamp, time budgets activate seamlessly measured from that
+/// moment without restarting the search.
+#[derive(Debug, Default)]
+pub struct PonderControl {
+    hit_at: OnceLock<Instant>,
+}
+
+impl PonderControl {
+    /// Creates an active ponder control (not yet hit).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            hit_at: OnceLock::new(),
+        }
+    }
+
+    /// Transitions from pondering into active timed search, recording `Instant::now()`.
+    /// Subsequent calls are idempotent no-ops.
+    pub fn hit(&self) {
+        let _ = self.hit_at.set(Instant::now());
+    }
+
+    /// Returns the timestamp when `ponderhit` was received, or `None` if still pondering.
+    #[must_use]
+    pub fn hit_time(&self) -> Option<Instant> {
+        self.hit_at.get().copied()
+    }
+
+    /// Returns `true` if `ponderhit` has been received.
+    #[must_use]
+    pub fn is_hit(&self) -> bool {
+        self.hit_at.get().is_some()
+    }
+}
 
 /// Search constraints parsed from a UCI `go` command or constructed programmatically.
 #[derive(Debug, Clone, Default)]

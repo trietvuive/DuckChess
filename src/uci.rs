@@ -17,8 +17,8 @@ use crate::engine::eval::EvalKind;
 use crate::engine::position_hash;
 use crate::engine::search::{
     DEFAULT_HASH_MB, DEFAULT_MOVE_OVERHEAD_MS, MAX_HASH_MB, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV,
-    MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS, SearchLimits, SearchResult,
-    Searcher,
+    MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS, PonderControl, SearchLimits,
+    SearchResult, Searcher,
 };
 
 use parser::{GoParams, UciCommand, parse_command};
@@ -38,6 +38,7 @@ pub struct Uci {
     searcher: Searcher,
     book: Option<OpeningBook>,
     own_book: bool,
+    ponder: bool,
     debug_mode: bool,
     configured_multi_pv: usize,
 }
@@ -65,6 +66,7 @@ impl Uci {
             searcher,
             book: None,
             own_book: true,
+            ponder: false,
             debug_mode: false,
             configured_multi_pv,
         }
@@ -123,6 +125,12 @@ impl Uci {
     #[must_use]
     pub const fn own_book(&self) -> bool {
         self.own_book
+    }
+
+    /// Whether UCI pondering is enabled (`Ponder`).
+    #[must_use]
+    pub const fn ponder(&self) -> bool {
+        self.ponder
     }
 
     /// Parses a UCI move string against the current board position.
@@ -295,6 +303,7 @@ impl Uci {
             writer,
             "option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min {MIN_MOVE_OVERHEAD_MS} max {MAX_MOVE_OVERHEAD_MS}"
         )?;
+        writeln!(writer, "option name Ponder type check default false")?;
         writeln!(writer, "uciok")
     }
 
@@ -370,6 +379,13 @@ impl Uci {
                     self.searcher.set_move_overhead_ms(non_neg);
                 }
             }
+            "ponder" => {
+                if val.eq_ignore_ascii_case("true") || val == "1" {
+                    self.ponder = true;
+                } else if val.eq_ignore_ascii_case("false") || val == "0" {
+                    self.ponder = false;
+                }
+            }
             "clearhash" => {
                 self.searcher.clear();
             }
@@ -396,7 +412,7 @@ impl Uci {
             binc: params.binc,
             movestogo: params.movestogo,
             mate: params.mate,
-            infinite: params.infinite || params.ponder,
+            infinite: params.infinite,
             searchmoves,
         }
     }
@@ -430,6 +446,7 @@ impl Uci {
 
         let limits = self.build_search_limits(&params);
         let stop = Arc::new(AtomicBool::new(false));
+        let ponder_control = params.ponder.then(|| Arc::new(PonderControl::new()));
         let mut hold_bestmove = params.infinite || params.ponder;
         let mut should_quit = false;
 
@@ -443,10 +460,18 @@ impl Uci {
         let search_result: io::Result<Option<SearchResult>> = std::thread::scope(|scope| {
             let search_tx = event_tx.clone();
             let worker_stop = Arc::clone(&stop);
+            let worker_ponder = ponder_control.clone();
             let search_handle = scope.spawn(move || {
-                let result = searcher.search(&board, history, &limits, worker_stop, |info| {
-                    let _ = search_tx.send(LoopEvent::SearchInfo(info.to_uci_string()));
-                });
+                let result = searcher.search_with_ponder(
+                    &board,
+                    history,
+                    &limits,
+                    worker_stop,
+                    worker_ponder,
+                    |info| {
+                        let _ = search_tx.send(LoopEvent::SearchInfo(info.to_uci_string()));
+                    },
+                );
                 let _ = search_tx.send(LoopEvent::SearchDone(result));
             });
 
@@ -477,9 +502,15 @@ impl Uci {
                             let _ = writeln!(writer, "info string debug recv: {trimmed}");
                         }
                         match parse_command(trimmed) {
-                            Some(UciCommand::Stop | UciCommand::PonderHit) => {
+                            Some(UciCommand::Stop) => {
                                 hold_bestmove = false;
                                 stop.store(true, Ordering::Relaxed);
+                            }
+                            Some(UciCommand::PonderHit) => {
+                                if let Some(ref ctrl) = ponder_control {
+                                    ctrl.hit();
+                                    hold_bestmove = params.infinite;
+                                }
                             }
                             Some(UciCommand::Quit) => {
                                 should_quit = true;

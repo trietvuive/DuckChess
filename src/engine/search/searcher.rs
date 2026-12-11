@@ -14,8 +14,8 @@ use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB, Transposition
 use super::negamax::{SearchWorker, Window};
 use super::types::{
     DEFAULT_MOVE_OVERHEAD_MS, DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_DEPTH,
-    MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS, Score,
-    SearchInfo, SearchLimits, SearchResult,
+    MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS,
+    PonderControl, Score, SearchInfo, SearchLimits, SearchResult,
 };
 
 const EMERGENCY_USABLE_MS: u64 = 20;
@@ -279,6 +279,24 @@ impl Searcher {
         history: &[u64],
         limits: &SearchLimits,
         stop: Arc<AtomicBool>,
+        on_info: F,
+    ) -> SearchResult {
+        self.search_with_ponder(pos, history, limits, stop, None, on_info)
+    }
+
+    /// Run iterative deepening search with optional UCI [`PonderControl`].
+    ///
+    /// When `ponder` is `Some` and not yet hit, time limits remain suspended so the
+    /// engine keeps searching on the opponent's clock. Once [`PonderControl::hit`]
+    /// is called, the precomputed `TimeBudget` activates seamlessly measured from
+    /// the hit timestamp without restarting the search.
+    pub fn search_with_ponder<F: FnMut(&SearchInfo)>(
+        &mut self,
+        pos: &Chess,
+        history: &[u64],
+        limits: &SearchLimits,
+        stop: Arc<AtomicBool>,
+        ponder: Option<Arc<PonderControl>>,
         mut on_info: F,
     ) -> SearchResult {
         let all_legals = pos.legal_moves();
@@ -312,6 +330,7 @@ impl Searcher {
         let start_time = Instant::now();
         let time_budget = self.calculate_time_budget(limits, pos.turn());
         let hard_limit = time_budget.map(|b| b.hard);
+        let emergency = time_budget.is_some_and(|b| b.emergency);
         let max_depth = limits.depth.map_or(MAX_DEPTH, |d| d.clamp(1, MAX_DEPTH));
         let root_hash = position_hash(pos);
         let internal_stop = Arc::new(AtomicBool::new(false));
@@ -330,6 +349,8 @@ impl Searcher {
             true,
             start_time,
             hard_limit,
+            emergency,
+            ponder.clone(),
             limits.nodes,
             Arc::clone(&global_nodes),
         ));
@@ -369,6 +390,8 @@ impl Searcher {
                         false,
                         start_time,
                         hard_limit,
+                        emergency,
+                        ponder.clone(),
                         node_limit,
                         Arc::clone(&global_nodes),
                     ));
@@ -548,8 +571,10 @@ impl Searcher {
                 break;
             }
 
-            // Stop immediately after depth 1 if only one legal move exists (timed/unrestricted games).
+            // Stop immediately after depth 1 if only one legal move exists (timed/unrestricted
+            // games) once the active clock is running (not while pondering on opponent's time).
             if root_moves.len() == 1
+                && worker.clock_elapsed().is_some()
                 && limits.depth.is_none()
                 && limits.nodes.is_none()
                 && !limits.infinite
@@ -558,10 +583,13 @@ impl Searcher {
                 break;
             }
 
-            // Time management: stop immediately on emergency low clock or hard limit,
-            // and scale soft limit by best-move stability/instability (never past hard limit).
-            if let Some(budget) = time_budget {
-                if budget.emergency || elapsed >= budget.hard {
+            // Time management: while pondering (`clock_elapsed()` is `None`), keep deepening.
+            // Once the active clock is running, stop immediately on emergency low clock or hard
+            // limit, and scale soft limit by best-move stability/instability (never past hard limit).
+            if let Some(budget) = time_budget
+                && let Some(clock_elapsed) = worker.clock_elapsed()
+            {
+                if budget.emergency || clock_elapsed >= budget.hard {
                     break;
                 }
 
@@ -585,7 +613,7 @@ impl Searcher {
                     .min(budget.hard)
                 };
 
-                if elapsed >= effective_soft {
+                if clock_elapsed >= effective_soft {
                     break;
                 }
             }
@@ -620,6 +648,20 @@ impl Searcher {
                     best_result.ponder_move = chosen.pv.get(1).cloned();
                     best_result.pv = chosen.pv.clone();
                 }
+            }
+        }
+
+        // Recover a legal ponder move from the TT if the final PV only contains the best move.
+        if best_result.ponder_move.is_none()
+            && let Some(ref bm) = best_result.best_move
+        {
+            let mut next_pos = pos.clone();
+            next_pos.play_unchecked(bm);
+            let next_hash = position_hash(&next_pos);
+            if let Some(entry) = self.tt.probe(next_hash)
+                && let Some(pm) = entry.best_move.to_move(&next_pos)
+            {
+                best_result.ponder_move = Some(pm);
             }
         }
 

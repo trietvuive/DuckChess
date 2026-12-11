@@ -12,6 +12,6 @@ pub use searcher::{Searcher, TimeBudget};
 pub use see::see_ge;
 pub use types::{
     DEFAULT_MOVE_OVERHEAD_MS, MATE_SCORE, MAX_DEPTH, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_PLY,
-    MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS, Score, SearchInfo, SearchLimits,
-    SearchResult,
+    MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS, PonderControl, Score, SearchInfo,
+    SearchLimits, SearchResult,
 };

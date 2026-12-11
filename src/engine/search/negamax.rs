@@ -20,7 +20,8 @@ use super::ordering::{
 use super::pv::PvTable;
 use super::see::see_ge;
 use super::types::{
-    DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, score_from_tt, score_to_tt,
+    DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, PonderControl, score_from_tt,
+    score_to_tt,
 };
 
 const EVAL_NONE: i32 = -INFINITY - 1;
@@ -80,6 +81,8 @@ pub(super) struct SearchWorker {
     pub(super) is_main: bool,
     pub(super) start_time: Instant,
     pub(super) time_limit: Option<Duration>,
+    pub(super) emergency: bool,
+    pub(super) ponder: Option<Arc<PonderControl>>,
     pub(super) node_limit: Option<u64>,
     pub(super) global_nodes: Arc<AtomicU64>,
     pub(super) local_nodes: u64,
@@ -104,6 +107,8 @@ impl SearchWorker {
         is_main: bool,
         start_time: Instant,
         time_limit: Option<Duration>,
+        emergency: bool,
+        ponder: Option<Arc<PonderControl>>,
         node_limit: Option<u64>,
         global_nodes: Arc<AtomicU64>,
     ) -> Self {
@@ -148,6 +153,8 @@ impl SearchWorker {
             is_main,
             start_time,
             time_limit,
+            emergency,
+            ponder,
             node_limit,
             global_nodes,
             local_nodes: 0,
@@ -204,6 +211,20 @@ impl SearchWorker {
         self.global_nodes.load(Ordering::Relaxed) + (self.local_nodes - self.flushed_nodes)
     }
 
+    /// Elapsed time against the active search clock.
+    ///
+    /// While pondering (`ponder` is `Some` and not yet hit), returns `None` so
+    /// time limits remain suspended. Once `ponderhit` arrives, returns time
+    /// elapsed since the hit instant. For normal searches, returns time elapsed
+    /// since `start_time`.
+    #[inline]
+    pub(super) fn clock_elapsed(&self) -> Option<Duration> {
+        match &self.ponder {
+            Some(ctrl) => ctrl.hit_time().map(|t| t.elapsed()),
+            None => Some(self.start_time.elapsed()),
+        }
+    }
+
     /// Poll external/internal stop flags, node cap, and hard time budget.
     pub(super) fn poll_limits(&mut self) -> bool {
         if self.aborted {
@@ -225,9 +246,8 @@ impl SearchWorker {
             return true;
         }
         if self.allow_time_abort
-            && self
-                .time_limit
-                .is_some_and(|limit| self.start_time.elapsed() >= limit)
+            && let Some(elapsed) = self.clock_elapsed()
+            && (self.emergency || self.time_limit.is_some_and(|limit| elapsed >= limit))
         {
             self.aborted = true;
             if self.is_main {
