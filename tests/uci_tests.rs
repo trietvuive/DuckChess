@@ -445,7 +445,7 @@ fn go_ponder_seamless_ponderhit_activates_clock_and_finishes_automatically() {
         uci.run_with_io(BufReader::new(chan_reader), chan_writer);
     });
 
-    // wtime=400ms (with 100ms Move Overhead -> hard limit ~12ms once hit).
+    // wtime=400ms (with 25ms Move Overhead -> hard limit ~19ms once hit).
     in_tx.send("position startpos".to_string()).unwrap();
     in_tx
         .send("go ponder wtime 400 btime 400".to_string())

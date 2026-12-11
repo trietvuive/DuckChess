@@ -596,7 +596,7 @@ fn rule50_dampening_scales_monotonically_and_matches_accumulator_stack() {
     let ev = nnue_eval();
     let base_fen = "4k3/8/4K3/8/3R4/8/8/8 w - -";
 
-    let halfmoves = [0u32, 20, 40, 50, 75, 90, 100];
+    let halfmoves = [0u32, 19, 20, 30, 40, 50, 75, 90, 100];
     let mut scores = Vec::with_capacity(halfmoves.len());
     for hm in halfmoves {
         let pos = chess(&format!("{base_fen} {hm} 40"));
@@ -615,21 +615,25 @@ fn rule50_dampening_scales_monotonically_and_matches_accumulator_stack() {
         "KRvK at hm=0 should be winning: {}",
         scores[0]
     );
+    // hm < 20 is untouched (fast-path with zero division) and hm == 20 is continuous at 100%.
+    assert_eq!(scores[1], scores[0], "hm=19 must remain untouched");
+    assert_eq!(scores[2], scores[0], "hm=20 must be continuous at 100%");
+    assert_eq!(scores[3], (scores[0] * 90) / 100, "hm=30 must be 90%");
     for pair in scores.windows(2) {
         assert!(
             pair[1] <= pair[0],
             "rule50 dampening must be monotonically non-increasing: {scores:?}",
         );
     }
-    assert!(scores[3] < scores[0], "hm=50 should be strictly below hm=0");
+    assert!(scores[5] < scores[0], "hm=50 should be strictly below hm=0");
     assert!(
-        scores[5] < scores[3],
+        scores[7] < scores[5],
         "hm=90 should be strictly below hm=50"
     );
     assert_eq!(*scores.last().unwrap(), 0, "hm=100 must evaluate to 0");
 
     // Verify continuity at hm=40 (80% of hm=0) and symmetry when Black is winning (negative score).
-    assert_eq!(scores[2], (scores[0] * 160) / 200);
+    assert_eq!(scores[4], (scores[0] * 80) / 100);
     let black_win_0 = chess("4k3/8/4K3/8/3r4/8/8/8 w - - 0 40");
     let black_win_50 = chess("4k3/8/4K3/8/3r4/8/8/8 w - - 50 40");
     let black_win_100 = chess("4k3/8/4K3/8/3r4/8/8/8 w - - 100 40");

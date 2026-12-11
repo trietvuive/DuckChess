@@ -1178,15 +1178,11 @@ impl SearchWorker {
         let mut precomputed_legals = None;
 
         if !in_check {
-            // Detect horizon stalemates in low-piece endgames before standing pat
-            // so bogus static evals are never returned or stored in TT.
-            if pos.board().by_color(pos.turn()).count() <= 4 || pos.board().occupied().count() <= 8
-            {
-                let legals = pos.legal_moves();
-                if legals.is_empty() {
-                    return DRAW_SCORE;
-                }
-                precomputed_legals = Some(legals);
+            // Fast lone-king stalemate check (~5-10 ns, zero MoveList alloc) before stand_pat.
+            let board = pos.board();
+            let own = board.by_color(pos.turn()).count();
+            if own == 1 && is_lone_king_stalemate(pos) {
+                return DRAW_SCORE;
             }
 
             stand_pat = known_eval
@@ -1197,9 +1193,22 @@ impl SearchWorker {
                         .map(i32::from)
                 })
                 .unwrap_or_else(|| self.evaluate_current(pos));
+
+            let low_piece_stalemate_risk = (2..=3).contains(&own) && board.occupied().count() <= 6;
             if stand_pat >= beta {
+                if low_piece_stalemate_risk && beta < 0 && pos.legal_moves().is_empty() {
+                    return DRAW_SCORE;
+                }
                 return stand_pat;
             }
+            if low_piece_stalemate_risk {
+                let legals = pos.legal_moves();
+                if legals.is_empty() {
+                    return DRAW_SCORE;
+                }
+                precomputed_legals = Some(legals);
+            }
+
             best_score = stand_pat;
             if stand_pat > alpha {
                 alpha = stand_pat;
@@ -1311,6 +1320,23 @@ impl SearchWorker {
 
         best_score
     }
+}
+
+#[inline]
+fn is_lone_king_stalemate(pos: &Chess) -> bool {
+    let board = pos.board();
+    let us = pos.turn();
+    let Some(king_sq) = board.king_of(us) else {
+        return false;
+    };
+    let enemy = !us;
+    let occ = board.occupied();
+    for sq in attacks::king_attacks(king_sq) {
+        if board.attacks_to(sq, enemy, occ).is_empty() {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]

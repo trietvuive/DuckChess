@@ -679,8 +679,8 @@ fn time_budget_80_move_schedules_never_flag() {
                 assert!(budget.soft <= budget.hard);
                 if !budget.emergency {
                     assert!(
-                        budget.hard <= Duration::from_millis(usable.as_millis() as u64 / 5),
-                        "move {}: sudden-death hard {:?} exceeded 20% of usable {:?}",
+                        budget.hard <= Duration::from_millis(usable.as_millis() as u64 / 4),
+                        "move {}: sudden-death hard {:?} exceeded 25% of usable {:?}",
                         mv_idx + 1,
                         budget.hard,
                         usable
@@ -710,8 +710,8 @@ fn time_budget_80_move_schedules_never_flag() {
     };
 
     // 5+0 (300s sudden death) and 1+0 (60s bullet sudden death).
-    simulate_sudden_death(300_000, 25_000);
-    simulate_sudden_death(60_000, 5_000);
+    simulate_sudden_death(300_000, 12_000);
+    simulate_sudden_death(60_000, 3_000);
 
     // 3+2 (180s + 2s increment) for 80 moves under both optimal and hard-limit spend.
     for use_hard in [false, true] {
@@ -811,7 +811,14 @@ fn time_budget_emergency_low_clock_and_overhead_clamping() {
     s.set_move_overhead_ms(DEFAULT_MOVE_OVERHEAD_MS);
 
     // Emergency cases: wtime <= overhead + 20ms (including wtime = 20ms, 1ms, 0ms).
-    for wtime_ms in [0u64, 1, 20, 100, 115, 120] {
+    for wtime_ms in [
+        0u64,
+        1,
+        20,
+        DEFAULT_MOVE_OVERHEAD_MS,
+        DEFAULT_MOVE_OVERHEAD_MS + 15,
+        DEFAULT_MOVE_OVERHEAD_MS + 20,
+    ] {
         let limits = SearchLimits {
             wtime: Some(Duration::from_millis(wtime_ms)),
             ..Default::default()

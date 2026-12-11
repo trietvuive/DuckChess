@@ -217,8 +217,8 @@ impl Searcher {
                 (usable_ms / m.min(5)).min((usable_ms * 45) / 100)
             }
         } else if inc_ms == 0 {
-            // Sudden death: never risk more than 20% of usable clock on a single move.
-            usable_ms / 5
+            // Sudden death: never risk more than 25% of usable clock on a single move.
+            usable_ms / 4
         } else {
             // Increment games: keep at least 60% of usable clock in reserve (increment arrives after move).
             (usable_ms * 40) / 100
@@ -228,12 +228,12 @@ impl Searcher {
         let divisor = if let Some(mtg) = limits.movestogo {
             u64::from(mtg.max(1)).saturating_add(1)
         } else if inc_ms == 0 {
-            if usable_ms < 5_000 {
-                50
-            } else if usable_ms < 15_000 {
-                45
+            if usable_ms < 3_000 {
+                38
+            } else if usable_ms < 10_000 {
+                32
             } else {
-                40
+                28
             }
         } else {
             34
@@ -245,17 +245,13 @@ impl Searcher {
             .min(max_hard_ms)
             .max(1);
 
-        let soft_ms = ((optimal_ms.saturating_mul(55)) / 100)
+        let soft_ms = ((optimal_ms.saturating_mul(70)) / 100)
             .min(max_hard_ms)
             .max(1);
 
-        let hard_ms = if inc_ms == 0 && limits.movestogo.is_none() {
-            optimal_ms.saturating_mul(2)
-        } else {
-            (optimal_ms.saturating_mul(22)) / 10
-        }
-        .min(max_hard_ms)
-        .max(soft_ms);
+        let hard_ms = ((optimal_ms.saturating_mul(22)) / 10)
+            .min(max_hard_ms)
+            .max(soft_ms);
 
         Some(TimeBudget {
             optimal: Duration::from_millis(optimal_ms),
@@ -602,11 +598,11 @@ impl Searcher {
                     } else if best_move_changed || score_drop {
                         Duration::from_millis((soft_ms.saturating_mul(140)) / 100)
                     } else if stable_iters >= 6 && depth >= 5 {
-                        Duration::from_millis(((soft_ms.saturating_mul(65)) / 100).max(1))
-                    } else if stable_iters >= 4 && depth >= 5 {
                         Duration::from_millis(((soft_ms.saturating_mul(75)) / 100).max(1))
+                    } else if stable_iters >= 4 && depth >= 5 {
+                        Duration::from_millis(((soft_ms.saturating_mul(82)) / 100).max(1))
                     } else if stable_iters >= 2 && depth >= 5 {
-                        Duration::from_millis(((soft_ms.saturating_mul(85)) / 100).max(1))
+                        Duration::from_millis(((soft_ms.saturating_mul(90)) / 100).max(1))
                     } else {
                         budget.soft
                     }

@@ -161,12 +161,42 @@ pub fn is_insufficient_material(pos: &Chess) -> bool {
 /// Shared by [`Evaluator::evaluate`] and [`nnue::AccumulatorStack::evaluate`] so
 /// incremental NNUE evaluation remains bit-for-bit identical to full evaluation.
 #[must_use]
+#[inline]
 pub(crate) fn adjust_endgame_and_rule50(pos: &Chess, raw_score: i32) -> i32 {
     let mut score = raw_score.clamp(-MAX_EVAL, MAX_EVAL);
     if score == 0 {
         return 0;
     }
 
+    let hm = pos.halfmoves();
+    let board = pos.board();
+    let occ = board.occupied().count();
+
+    // Fast-path: all theoretical draw & opposite-colored bishop rules either have <= 6
+    // pieces on the board or no queens/rooks at all, skipping 99% of middlegames.
+    if occ <= 6 || (board.queens() | board.rooks()).is_empty() {
+        score = scale_endgame_eval(pos, score);
+    }
+
+    // 50-move (`halfmoves`) dampening (zero division overhead for `hm < 20`):
+    // - hm in 0..20:   100% (untouched)
+    // - hm in 20..=40: smooth decay from 100% down to 80% (`score * (120 - hm) / 100`)
+    // - hm in 41..=100: linear ramp from 80% down to 0% (`score * (100 - hm) * 4 / 300`)
+    if hm >= 20 {
+        let hm = hm.min(100) as i32;
+        let s = i64::from(score);
+        score = if hm <= 40 {
+            ((s * i64::from(120 - hm)) / 100) as i32
+        } else {
+            ((s * i64::from(100 - hm) * 4) / 300) as i32
+        };
+    }
+
+    score
+}
+
+#[cold]
+fn scale_endgame_eval(pos: &Chess, mut score: i32) -> i32 {
     let board = pos.board();
     let strong = if score > 0 { pos.turn() } else { !pos.turn() };
     let strong_bb = board.by_color(strong);
@@ -274,18 +304,5 @@ pub(crate) fn adjust_endgame_and_rule50(pos: &Chess, raw_score: i32) -> i32 {
         }
     }
 
-    // 50-move (`halfmoves`) dampening:
-    // - hm in 0..=40: smooth decay from 100% down to 80% (`score * (200 - hm) / 200`)
-    // - hm in 41..=100: linear ramp from 80% down to 0% (`score * (100 - hm) * 4 / 300`)
-    let hm = pos.halfmoves().min(100) as i32;
-    if hm > 0 {
-        let s = i64::from(score);
-        score = if hm <= 40 {
-            ((s * i64::from(200 - hm)) / 200) as i32
-        } else {
-            ((s * i64::from(100 - hm) * 4) / 300) as i32
-        };
-    }
-
-    score.clamp(-MAX_EVAL, MAX_EVAL)
+    score
 }
