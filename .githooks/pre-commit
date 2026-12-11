@@ -1,17 +1,16 @@
 #!/bin/sh
 
-set -e
+set -eu
 cd "$(git rev-parse --show-toplevel)"
 
-echo "Running cargo fmt..."
-cargo fmt --all
-# Re-stage any files that fmt changed so the commit includes formatted code.
-git add -u
-
-echo "Running cargo lint (clippy)..."
-cargo lint || {
-    echo "Commit aborted: fix clippy warnings above (cargo lint)"
+echo "Checking formatting (cargo fmt)..."
+cargo fmt --all -- --check || {
+    echo "Commit aborted: code is not formatted. Run 'cargo fmt --all' and re-stage." >&2
     exit 1
 }
 
-exit 0
+echo "Running cargo lint (clippy)..."
+cargo lint || {
+    echo "Commit aborted: fix clippy warnings above (cargo lint)." >&2
+    exit 1
+}

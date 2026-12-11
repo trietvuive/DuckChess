@@ -45,8 +45,8 @@ engine:
 
   uci_options:
     Threads: 1
-    Hash: 256
-    Eval: Material
+    Hash: 128
+    Eval: NNUE
     Randomness: 50
 
 abort_time: 30

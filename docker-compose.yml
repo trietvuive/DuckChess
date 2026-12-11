@@ -2,5 +2,6 @@ services:
   lichess-bot:
     build: .
     container_name: duck-chess-bot
+    init: true
     restart: unless-stopped
     env_file: .env

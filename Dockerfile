@@ -1,11 +1,10 @@
-FROM rust:1.86-slim AS builder
+FROM rust:1-slim AS builder
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY src/ src/
 
-RUN cargo build --release --bin duck_chess && \
-    strip target/release/duck_chess
+RUN cargo build --release --bin duck_chess
 
 # -------------------------------------------------------------------
 
@@ -17,15 +16,23 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-RUN git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git .
+RUN git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git . && \
+    pip install --no-cache-dir -r requirements.txt && \
+    rm -rf /app/.git && \
+    apt-get purge -y --auto-remove git && \
+    rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir -r requirements.txt
+RUN useradd -m -u 10001 bot && mkdir -p /app/engines
 
-RUN mkdir -p /app/engines
 COPY --from=builder /build/target/release/duck_chess /app/engines/duck_chess
-
 COPY config.docker.yml /app/config.yml.template
+COPY scripts/configure_bot.py /app/configure_bot.py
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
+
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh /app/configure_bot.py && \
+    chmod +x /app/docker-entrypoint.sh && \
+    chown -R bot:bot /app
+
+USER bot
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]

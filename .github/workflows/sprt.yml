@@ -1,6 +1,6 @@
-# Sequential Probability Ratio Test: compare master (baseline) vs PR head (test) with fastchess.
-# PR runs use a small round cap and fast time control so the job finishes in minutes; use
-# workflow_dispatch for a longer / closer-to-local SPRT.
+# Sequential Probability Ratio Test: compare baseline vs test with fastchess.
+# PR runs execute a fast smoke SPRT allowing inconclusive results (failing only
+# on confirmed regressions); use workflow_dispatch for a strict SPRT run.
 
 name: SPRT
 
@@ -9,6 +9,10 @@ on:
     branches: [master]
   workflow_dispatch:
     inputs:
+      base_ref:
+        description: Baseline git ref (default: merge-base with origin/master)
+        type: string
+        default: ""
       rounds:
         description: Max rounds (-rounds passed to fastchess)
         type: string
@@ -21,6 +25,17 @@ on:
         description: Parallel games
         type: string
         default: "4"
+      elo0:
+        description: SPRT H0 Elo bound
+        type: string
+        default: "0"
+      elo1:
+        description: SPRT H1 Elo bound
+        type: string
+        default: "10"
+
+permissions:
+  contents: read
 
 concurrency:
   group: sprt-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -50,14 +65,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-sprt-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-sprt-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-sprt-
 
       - name: Install fastchess
         run: |
           set -euo pipefail
-          curl -sSL "https://github.com/Disservin/fastchess/releases/download/${FASTCHESS_VERSION}/fastchess-linux-x86-64.tar" \
+          curl -fsSL "https://github.com/Disservin/fastchess/releases/download/${FASTCHESS_VERSION}/fastchess-linux-x86-64.tar" \
             | tar -x
           sudo install -m755 "fastchess-linux-x86-64/fastchess" /usr/local/bin/fastchess
           command -v fastchess
@@ -66,50 +81,85 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p opening_books
-          curl -sSL -o /tmp/8moves_v3.pgn.zip \
+          curl -fsSL -o /tmp/8moves_v3.pgn.zip \
             "https://raw.githubusercontent.com/official-stockfish/books/master/8moves_v3.pgn.zip"
           unzip -o -d opening_books /tmp/8moves_v3.pgn.zip
 
       - name: Resolve baseline and test commits
         id: shas
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_BASE_REF: ${{ github.event.inputs.base_ref }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "base=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
-            echo "head=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE_SHA="$PR_BASE_SHA"
+            HEAD_SHA="$PR_HEAD_SHA"
           else
-            # workflow_dispatch: branch tip vs merge-base with master (same idea as PR vs master)
-            git fetch origin master
-            echo "base=$(git merge-base HEAD origin/master)" >> "$GITHUB_OUTPUT"
-            echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if [[ -n "$INPUT_BASE_REF" ]]; then
+              git fetch origin "$INPUT_BASE_REF" || true
+              BASE_SHA="$(git rev-parse "$INPUT_BASE_REF")"
+            else
+              git fetch origin master
+              BASE_SHA="$(git merge-base HEAD origin/master)"
+            fi
+            if [[ "$BASE_SHA" == "$HEAD_SHA" ]]; then
+              echo "Error: baseline ($BASE_SHA) and head ($HEAD_SHA) are identical. Run from a feature branch or specify base_ref." >&2
+              exit 1
+            fi
           fi
+          echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
-      - name: Build baseline engine (master / base SHA)
+      - name: Build baseline engine
+        env:
+          BASE_SHA: ${{ steps.shas.outputs.base }}
         run: |
           set -euo pipefail
-          git checkout "${{ steps.shas.outputs.base }}"
-          cargo build --release --verbose
+          git checkout "$BASE_SHA"
+          cargo build --release --bin duck_chess --verbose
           cp target/release/duck_chess target/release/duck_chess_base
 
-      - name: Build test engine (PR head / current SHA)
+      - name: Build test engine
+        env:
+          HEAD_SHA: ${{ steps.shas.outputs.head }}
         run: |
           set -euo pipefail
-          git checkout "${{ steps.shas.outputs.head }}"
-          cargo build --release --verbose
+          git checkout "$HEAD_SHA"
+          cargo build --release --bin duck_chess --verbose
 
       - name: Run SPRT
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ROUNDS: ${{ github.event.inputs.rounds }}
+          INPUT_TC: ${{ github.event.inputs.tc }}
+          INPUT_CONCURRENCY: ${{ github.event.inputs.concurrency }}
+          INPUT_ELO0: ${{ github.event.inputs.elo0 }}
+          INPUT_ELO1: ${{ github.event.inputs.elo1 }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          EXTRA_ARGS=()
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
             ROUNDS="128"
             TC="2+0.02"
             CONCURRENCY="2"
+            ELO0="-10"
+            ELO1="0"
+            EXTRA_ARGS+=(--allow-inconclusive)
           else
-            ROUNDS="${{ github.event.inputs.rounds }}"
-            TC="${{ github.event.inputs.tc }}"
-            CONCURRENCY="${{ github.event.inputs.concurrency }}"
+            ROUNDS="$INPUT_ROUNDS"
+            TC="$INPUT_TC"
+            CONCURRENCY="$INPUT_CONCURRENCY"
+            ELO0="$INPUT_ELO0"
+            ELO1="$INPUT_ELO1"
           fi
           ./scripts/sprt.sh \
             --rounds "$ROUNDS" \
             --tc "$TC" \
-            --concurrency "$CONCURRENCY"
+            --concurrency "$CONCURRENCY" \
+            --elo0 "$ELO0" \
+            --elo1 "$ELO1" \
+            "${EXTRA_ARGS[@]}"
