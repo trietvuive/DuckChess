@@ -17,7 +17,7 @@ pub const MIN_MOVE_OVERHEAD_MS: u64 = 0;
 pub const MAX_MOVE_OVERHEAD_MS: u64 = 5_000;
 
 pub(super) const INFINITY: i32 = 30_000;
-pub(super) const MATE_THRESHOLD: i32 = MATE_SCORE - MAX_PLY as i32;
+pub(super) const MATE_THRESHOLD: i32 = MATE_SCORE - 2 * MAX_PLY as i32;
 pub(super) const DRAW_SCORE: i32 = 0;
 
 /// Lock-free state for UCI pondering (`go ponder` -> `ponderhit`).

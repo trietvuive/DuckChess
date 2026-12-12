@@ -120,12 +120,14 @@ impl Evaluator {
         self.backend = kind;
     }
 
-    /// Static evaluation in centipawns from the side-to-move perspective.
+    /// Static evaluation with endgame draw scaling applied, without 50-move
+    /// (`halfmoves`) dampening.
     ///
-    /// Returns `0` for insufficient-material draws, applies theoretical endgame
-    /// draw scaling and 50-move dampening, and clamps scores to `[-MAX_EVAL, MAX_EVAL]`.
+    /// Invariant to `pos.halfmoves()` and therefore safe to cache in the
+    /// transposition table.
     #[must_use]
-    pub fn evaluate(&self, pos: &Chess) -> i32 {
+    #[inline]
+    pub(crate) fn evaluate_raw(&self, pos: &Chess) -> i32 {
         if is_insufficient_material(pos) {
             return 0;
         }
@@ -133,7 +135,16 @@ impl Evaluator {
             EvalKind::Nnue => nnue::evaluate(pos),
             EvalKind::Material => material::evaluate(pos),
         };
-        adjust_endgame_and_rule50(pos, raw)
+        adjust_endgame(pos, raw)
+    }
+
+    /// Static evaluation in centipawns from the side-to-move perspective.
+    ///
+    /// Returns `0` for insufficient-material draws, applies theoretical endgame
+    /// draw scaling and 50-move dampening, and clamps scores to `[-MAX_EVAL, MAX_EVAL]`.
+    #[must_use]
+    pub fn evaluate(&self, pos: &Chess) -> i32 {
+        apply_rule50_dampening(self.evaluate_raw(pos), pos.halfmoves())
     }
 }
 
@@ -155,20 +166,18 @@ pub fn is_insufficient_material(pos: &Chess) -> bool {
     pos.is_insufficient_material()
 }
 
-/// Apply theoretical endgame draw scaling and 50-move (`halfmoves`) dampening,
-/// then clamp to `[-MAX_EVAL, MAX_EVAL]`.
+/// Clamp `raw_score` to `[-MAX_EVAL, MAX_EVAL]` and apply theoretical endgame draw scaling.
 ///
-/// Shared by [`Evaluator::evaluate`] and [`nnue::AccumulatorStack::evaluate`] so
-/// incremental NNUE evaluation remains bit-for-bit identical to full evaluation.
+/// Independent of `pos.halfmoves()`, so the result is safe to cache in the
+/// transposition table and combine with [`apply_rule50_dampening`] after probing.
 #[must_use]
 #[inline]
-pub(crate) fn adjust_endgame_and_rule50(pos: &Chess, raw_score: i32) -> i32 {
+pub(crate) fn adjust_endgame(pos: &Chess, raw_score: i32) -> i32 {
     let mut score = raw_score.clamp(-MAX_EVAL, MAX_EVAL);
     if score == 0 {
         return 0;
     }
 
-    let hm = pos.halfmoves();
     let board = pos.board();
     let occ = board.occupied().count();
 
@@ -178,21 +187,27 @@ pub(crate) fn adjust_endgame_and_rule50(pos: &Chess, raw_score: i32) -> i32 {
         score = scale_endgame_eval(pos, score);
     }
 
-    // 50-move (`halfmoves`) dampening (zero division overhead for `hm < 20`):
-    // - hm in 0..20:   100% (untouched)
-    // - hm in 20..=40: smooth decay from 100% down to 80% (`score * (120 - hm) / 100`)
-    // - hm in 41..=100: linear ramp from 80% down to 0% (`score * (100 - hm) * 4 / 300`)
-    if hm >= 20 {
-        let hm = hm.min(100) as i32;
-        let s = i64::from(score);
-        score = if hm <= 40 {
-            ((s * i64::from(120 - hm)) / 100) as i32
-        } else {
-            ((s * i64::from(100 - hm) * 4) / 300) as i32
-        };
-    }
-
     score
+}
+
+/// Apply 50-move (`halfmoves`) dampening to an already-clamped static evaluation.
+///
+/// - `hm < 20`:   100% (fast-path, zero division overhead)
+/// - `hm 20..=40`: smooth decay from 100% down to 80% (`score * (120 - hm) / 100`)
+/// - `hm 41..=100`: linear ramp from 80% down to 0% (`score * (100 - hm) * 4 / 300`)
+#[must_use]
+#[inline]
+pub(crate) fn apply_rule50_dampening(score: i32, halfmoves: u32) -> i32 {
+    if score == 0 || halfmoves < 20 {
+        return score;
+    }
+    let hm = halfmoves.min(100) as i32;
+    let s = i64::from(score);
+    if hm <= 40 {
+        ((s * i64::from(120 - hm)) / 100) as i32
+    } else {
+        ((s * i64::from(100 - hm) * 4) / 300) as i32
+    }
 }
 
 #[cold]
@@ -245,8 +260,21 @@ fn scale_endgame_eval(pos: &Chess, mut score: i32) -> i32 {
                 };
                 let king_dist = weak_king.distance(corner);
 
+                let min_pawn_dist = s_pawns_bb
+                    .into_iter()
+                    .map(|sq| {
+                        let d = sq.distance(corner);
+                        let on_start = (strong == Color::White && sq.rank() == Rank::Second)
+                            || (strong == Color::Black && sq.rank() == Rank::Seventh);
+                        d.saturating_sub(u32::from(on_start))
+                    })
+                    .min()
+                    .unwrap_or(0);
+
                 if s_bishops == 0 {
-                    if king_dist <= 1 {
+                    if king_dist == 0
+                        || (king_dist == 1 && !(pos.turn() == strong && min_pawn_dist == 1))
+                    {
                         score /= 32;
                     }
                 } else {
@@ -256,28 +284,45 @@ fn scale_endgame_eval(pos: &Chess, mut score: i32) -> i32 {
                     let corner_is_light = Bitboard::LIGHT_SQUARES.contains(corner);
 
                     if single_color_bishops && bishop_is_light != corner_is_light {
-                        let min_pawn_dist = s_pawns_bb
-                            .into_iter()
-                            .map(|sq| {
-                                let d = sq.distance(corner);
-                                let on_start = (strong == Color::White
-                                    && sq.rank() == Rank::Second)
-                                    || (strong == Color::Black && sq.rank() == Rank::Seventh);
-                                d.saturating_sub(u32::from(on_start))
-                            })
-                            .min()
-                            .unwrap_or(0);
-                        if king_dist <= 1 || king_dist <= min_pawn_dist {
+                        let tempo = u32::from(pos.turn() == strong);
+                        let can_reach_corner = if king_dist == 0 {
+                            true
+                        } else if king_dist == 1 {
+                            !(pos.turn() == strong && min_pawn_dist == 1)
+                        } else {
+                            // Only scale when the defending king beats both the pawn and the
+                            // attacking king to the corner, so shouldered/cut-off kings stay winning.
+                            let sk_dist = board
+                                .king_of(strong)
+                                .map_or(u32::MAX, |sk| sk.distance(corner));
+                            king_dist + tempo <= min_pawn_dist && king_dist + tempo < sk_dist
+                        };
+                        if can_reach_corner {
                             score /= 32;
                         }
                     }
                 }
             }
         }
-        // 3. Pawnless minor-piece draws: strong has 0P, 0Q, 0R, <= 2 minors and weak has >= 1 minor
-        //    (KBNvK and KBBvK are intentionally unscaled and remain winning).
-        else if s_pawns == 0 && s_rooks == 0 && s_minors <= 2 && w_minors >= 1 {
-            score /= 16;
+        // 3. Pawnless minor-piece draws: neither side has pawns, rooks, or queens;
+        //    strong has <= 2 minors and weak has >= 1 minor.
+        //    Winning KBB (bishop pair) vs KN is intentionally unscaled (like KBNvK/KBBvK).
+        else if s_pawns == 0
+            && s_rooks == 0
+            && w_pawns == 0
+            && w_rooks == 0
+            && w_queens == 0
+            && s_minors <= 2
+            && w_minors >= 1
+        {
+            let strong_bishop_pair = s_bishops >= 2
+                && !(s_bishops_bb & Bitboard::LIGHT_SQUARES).is_empty()
+                && !(s_bishops_bb & Bitboard::DARK_SQUARES).is_empty();
+            let is_winning_kbb_vs_kn =
+                strong_bishop_pair && s_knights == 0 && w_knights == 1 && w_bishops == 0;
+            if !is_winning_kbb_vs_kn {
+                score /= 16;
+            }
         }
         // 4. Pawnless rook vs minor / rook+minor vs rook: KRvKB, KRvKN, KRBvKR, KRNvKR.
         else if s_pawns == 0

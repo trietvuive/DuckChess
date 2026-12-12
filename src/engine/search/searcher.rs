@@ -66,6 +66,11 @@ impl Searcher {
     pub fn set_hash_mb(&mut self, size_mb: usize) {
         let clamped = size_mb.clamp(MIN_HASH_MB, MAX_HASH_MB);
         if clamped != self.tt.size_mb() {
+            // Drop the previous table before allocating the new one so large hash
+            // resizes do not transiently double peak RAM.
+            if self.tt.size_mb() > MIN_HASH_MB && clamped > MIN_HASH_MB {
+                self.tt = Arc::new(TranspositionTable::new(MIN_HASH_MB));
+            }
             self.tt = Arc::new(TranspositionTable::new(clamped));
         }
     }
@@ -462,7 +467,7 @@ impl Searcher {
 
             for pv_idx in 0..num_pvs {
                 let prev_score = prev_scores[pv_idx];
-                let preferred = prev_moves[pv_idx].as_ref();
+                let mut preferred = prev_moves[pv_idx].clone();
 
                 let mut delta = 50;
                 let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
@@ -481,7 +486,7 @@ impl Searcher {
                         &excluded,
                         depth as i32,
                         Window { alpha, beta },
-                        preferred,
+                        preferred.as_ref(),
                     );
                     if worker.aborted {
                         break None;
@@ -491,6 +496,9 @@ impl Searcher {
                         alpha = (alpha - delta).max(-INFINITY);
                         delta = (delta * 2).min(INFINITY);
                     } else if out.score >= beta && beta < INFINITY {
+                        if out.best_move.is_some() {
+                            preferred = out.best_move;
+                        }
                         beta = (beta + delta).min(INFINITY);
                         delta = (delta * 2).min(INFINITY);
                     } else {
@@ -704,6 +712,7 @@ fn run_helper_iterative(
             (-INFINITY, INFINITY)
         };
 
+        let mut preferred = prev_move.clone();
         loop {
             let out = worker.search_root(
                 pos,
@@ -711,7 +720,7 @@ fn run_helper_iterative(
                 &[],
                 depth as i32,
                 Window { alpha, beta },
-                prev_move.as_ref(),
+                preferred.as_ref(),
             );
             if worker.aborted {
                 break;
@@ -721,6 +730,9 @@ fn run_helper_iterative(
                 alpha = (alpha - delta).max(-INFINITY);
                 delta = (delta * 2).min(INFINITY);
             } else if out.score >= beta && beta < INFINITY {
+                if out.best_move.is_some() {
+                    preferred = out.best_move;
+                }
                 beta = (beta + delta).min(INFINITY);
                 delta = (delta * 2).min(INFINITY);
             } else {

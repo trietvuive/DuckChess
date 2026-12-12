@@ -14,7 +14,8 @@
 //! l1b : i32 x 1                            output bias
 //! ```
 //!
-//! Trained with `cargo run --bin train_nnue --features train --release`.
+//! Trained with `cargo run --bin train_nnue --release --features train-cuda`
+//! (or `--features train-rocm` / `--features train-metal`).
 
 mod simd;
 
@@ -22,7 +23,7 @@ use std::sync::LazyLock;
 
 use shakmaty::{CastlingSide, Chess, Color, Move, Position, Role, Square};
 
-use super::{adjust_endgame_and_rule50, is_insufficient_material};
+use super::{adjust_endgame, apply_rule50_dampening, is_insufficient_material};
 
 /// Number of `Chess768` input features (`64 squares x 6 piece types x 2 colors`).
 pub const INPUT_SIZE: usize = 768;
@@ -450,15 +451,14 @@ impl AccumulatorStack {
         }
     }
 
-    /// Evaluate the current position in centipawns from `pos.turn()`, matching
-    /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
+    /// Evaluate the current position with endgame draw scaling applied,
+    /// without 50-move (`halfmoves`) dampening.
     ///
-    /// Short-circuits insufficient-material draws to `0`, materializes only dirty
-    /// ancestor plies up to the current ply, applies endgame draw scaling and
-    /// 50-move dampening, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
+    /// Invariant to `pos.halfmoves()` and therefore safe to cache in the
+    /// transposition table.
     #[must_use]
     #[inline]
-    pub fn evaluate(&mut self, pos: &Chess) -> i32 {
+    pub(crate) fn evaluate_raw(&mut self, pos: &Chess) -> i32 {
         if is_insufficient_material(pos) {
             return 0;
         }
@@ -471,7 +471,19 @@ impl AccumulatorStack {
             let acc_idx = usize::from(self.plies[self.ply].acc_idx);
             self.accs[acc_idx].evaluate(pos.turn())
         };
-        adjust_endgame_and_rule50(pos, raw)
+        adjust_endgame(pos, raw)
+    }
+
+    /// Evaluate the current position in centipawns from `pos.turn()`, matching
+    /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
+    ///
+    /// Short-circuits insufficient-material draws to `0`, materializes only dirty
+    /// ancestor plies up to the current ply, applies endgame draw scaling and
+    /// 50-move dampening, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
+    #[must_use]
+    #[inline]
+    pub fn evaluate(&mut self, pos: &Chess) -> i32 {
+        apply_rule50_dampening(self.evaluate_raw(pos), pos.halfmoves())
     }
 
     fn materialize(&mut self) {

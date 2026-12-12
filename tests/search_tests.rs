@@ -969,6 +969,39 @@ fn search_detects_stalemate_in_1_at_depth_1_and_avoids_blundering() {
 }
 
 #[test]
+fn search_qsearch_detects_stalemate_when_stand_pat_ge_beta_ge_zero() {
+    // Black has Ka1 + Pa2 (own=2, occupied=3 <= 6) and is up a pawn (stand_pat > 0).
+    // White's c3c2 stalemates Black immediately; every other White king move loses the pawn
+    // race, setting root alpha < 0 so child qsearch sees beta = -alpha > 0 and stand_pat >= beta.
+    // Previously `&& beta < 0` skipped stalemate detection here and returned stand_pat.
+    let pos = from_fen("8/8/8/8/8/2K5/p7/k7 w - - 0 1");
+    let c3c2 = uci_move(&pos, "c3c2");
+
+    for backend in EvalKind::ALL {
+        let mut s = Searcher::with_hash_mb(1);
+        s.set_eval_kind(backend);
+        let res = s.search_simple(
+            &pos,
+            &SearchLimits {
+                depth: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            res.best_move,
+            Some(c3c2.clone()),
+            "depth-1 search with {backend} must find saving stalemate c3c2, got {:?}",
+            res.best_move,
+        );
+        assert_eq!(
+            res.score, 0,
+            "depth-1 stalemate save with {backend} must score 0, got {}",
+            res.score,
+        );
+    }
+}
+
+#[test]
 fn search_evaluates_mtsp9liz_wrong_bishop_and_knnvsk_near_zero_at_depth_8() {
     let mut s = Searcher::with_hash_mb(4);
 
@@ -1012,11 +1045,13 @@ fn search_evaluates_mtsp9liz_wrong_bishop_and_knnvsk_near_zero_at_depth_8() {
 
 #[test]
 fn search_tt_guard_respects_high_halfmove_clock() {
-    // Populate TT at halfmoves=0 with a high winning score for KRvK, then search the
-    // exact same board at halfmoves=98: stale low-halfmove TT entries must not mask the
-    // impending 50-move draw.
+    // 1. 0 -> 98: Populate TT at halfmoves=0 with a high winning score for KRvK, then search
+    //    the exact same board at halfmoves=98: stale low-halfmove TT entries must not mask the
+    //    impending 50-move draw.
     let mut s = Searcher::with_hash_mb(4);
     let low_hm = from_fen("4k3/8/4K3/8/3R4/8/8/8 w - - 0 40");
+    let high_hm = from_fen("4k3/8/4K3/8/3R4/8/8/8 w - - 98 89");
+
     let low_res = s.search_simple(
         &low_hm,
         &SearchLimits {
@@ -1030,7 +1065,6 @@ fn search_tt_guard_respects_high_halfmove_clock() {
         low_res.score,
     );
 
-    let high_hm = from_fen("4k3/8/4K3/8/3R4/8/8/8 w - - 98 89");
     let high_res = s.search_simple(
         &high_hm,
         &SearchLimits {
@@ -1043,6 +1077,36 @@ fn search_tt_guard_respects_high_halfmove_clock() {
         "KRvK at halfmoves=98 must not reuse stale low-halfmove TT score (got {} vs low_hm {})",
         high_res.score,
         low_res.score,
+    );
+
+    // 2. 98 -> 0: Search at halfmoves=98 first (reaching 50-move DRAW_SCORE leaves), then
+    //    search the exact same board at halfmoves=0 with the SAME warm TT: high-halfmove
+    //    searches must never write draw-poisoned scores into TT.
+    let mut s_rev = Searcher::with_hash_mb(4);
+    let high_first = s_rev.search_simple(
+        &high_hm,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    assert!(
+        high_first.score.abs() < 80,
+        "KRvK at halfmoves=98 should score near 0, got {}",
+        high_first.score,
+    );
+
+    let low_after_high = s_rev.search_simple(
+        &low_hm,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    assert!(
+        low_after_high.score > 300,
+        "KRvK at halfmoves=0 must not be poisoned by prior halfmoves=98 TT writes (got {})",
+        low_after_high.score,
     );
 }
 

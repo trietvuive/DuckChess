@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use shakmaty::{Bitboard, Chess, Color, Move, Position, Rank, Role, Square, attacks};
 
 use crate::engine::eval::nnue::AccumulatorStack;
-use crate::engine::eval::{EvalKind, Evaluator, is_insufficient_material, piece_value};
+use crate::engine::eval::{
+    EvalKind, Evaluator, apply_rule50_dampening, is_insufficient_material, piece_value,
+};
 use crate::engine::position_hash;
 use crate::engine::tt::{PackedMove, TTEntry, TTFlag, TranspositionTable};
 
@@ -73,6 +75,7 @@ pub(super) struct SearchWorker {
     pub(super) pv: PvTable,
     pub(super) eval_stack: [i32; MAX_PLY + 2],
     pub(super) move_stack: [Option<(Color, Role, Square)>; MAX_PLY + 2],
+    pub(super) plies_from_null: [usize; MAX_PLY + 2],
     pub(super) hash_stack: Vec<u64>,
     pub(super) root_history_len: usize,
     pub(super) external_stop: Arc<AtomicBool>,
@@ -133,6 +136,9 @@ impl SearchWorker {
             EvalKind::Material => (None, 1),
         };
 
+        let mut plies_from_null = [0usize; MAX_PLY + 2];
+        plies_from_null[0] = root_history_len;
+
         Self {
             tt,
             evaluator,
@@ -145,6 +151,7 @@ impl SearchWorker {
             pv: PvTable::new(),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
+            plies_from_null,
             hash_stack,
             root_history_len,
             external_stop,
@@ -167,12 +174,17 @@ impl SearchWorker {
     }
 
     #[inline]
-    fn evaluate_current(&mut self, pos: &Chess) -> i32 {
+    fn evaluate_raw(&mut self, pos: &Chess) -> i32 {
         if let Some(ref mut stack) = self.nnue_stack {
-            stack.evaluate(pos)
+            stack.evaluate_raw(pos)
         } else {
-            self.evaluator.evaluate(pos)
+            self.evaluator.evaluate_raw(pos)
         }
+    }
+
+    #[inline]
+    fn evaluate_current(&mut self, pos: &Chess) -> i32 {
+        apply_rule50_dampening(self.evaluate_raw(pos), pos.halfmoves())
     }
 
     #[inline]
@@ -272,12 +284,16 @@ impl SearchWorker {
     /// Check repetition draw at `ply > 0`:
     /// - 2-fold repetition within the current search tree -> draw.
     /// - 3-fold repetition counting prior game history -> draw.
-    fn is_repetition(&self, hash: u64, halfmoves: u32) -> bool {
+    ///
+    /// Never scans across a null move (`plies_from_null` cap) so null moves
+    /// cannot shift side-to-move parity or create false repetitions.
+    fn is_repetition(&self, hash: u64, halfmoves: u32, plies_from_null: usize) -> bool {
         let len = self.hash_stack.len();
-        if len < 3 || halfmoves < 2 {
+        let max_back = (halfmoves as usize).min(plies_from_null);
+        if len < 3 || max_back < 2 {
             return false;
         }
-        let earliest = (len - 1).saturating_sub(halfmoves as usize);
+        let earliest = (len - 1).saturating_sub(max_back);
         let mut idx = len - 3;
         let mut prior_hits = 0u32;
 
@@ -312,6 +328,8 @@ impl SearchWorker {
         let mut alpha = window.alpha;
         let beta = window.beta;
         self.pv.clear_ply(0);
+        self.killers.clear_ply(1);
+        self.plies_from_null[0] = self.root_history_len;
         if self.poll_limits() {
             return RootOutcome {
                 best_move: None,
@@ -342,14 +360,15 @@ impl SearchWorker {
         }
 
         let in_check = pos.is_check();
-        let root_static_eval = if in_check {
-            EVAL_NONE
-        } else if pos.halfmoves() < 80
-            && let Some(cached) = tt_entry.and_then(|e| e.static_eval)
-        {
-            i32::from(cached)
+        let (root_unscaled_eval, root_static_eval) = if in_check {
+            (EVAL_NONE, EVAL_NONE)
         } else {
-            self.evaluate_current(pos)
+            let unscaled = if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
+                i32::from(cached)
+            } else {
+                self.evaluate_raw(pos)
+            };
+            (unscaled, apply_rule50_dampening(unscaled, pos.halfmoves()))
         };
         self.eval_stack[0] = root_static_eval;
 
@@ -391,6 +410,7 @@ impl SearchWorker {
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
             self.move_stack[0] = Some((side, mv.role(), mv.to()));
+            self.plies_from_null[1] = self.plies_from_null[0] + 1;
             self.push_nnue_move(pos, &mv);
 
             let score = if i == 0 {
@@ -454,8 +474,10 @@ impl SearchWorker {
             }
         }
 
-        // Only write root TT when searching the full root set (not an excluded MultiPV pass).
+        // Only write root TT when searching the full root set (not an excluded MultiPV pass)
+        // and safely below the 50-move cliff.
         if excluded.is_empty()
+            && pos.halfmoves() < 80
             && let Some(ref bm) = best_move
         {
             let flag = if best_score >= beta {
@@ -465,12 +487,17 @@ impl SearchWorker {
             } else {
                 TTFlag::Exact
             };
+            let store_move = if flag == TTFlag::UpperBound {
+                PackedMove::NONE
+            } else {
+                PackedMove::from_move(bm)
+            };
             self.tt.store(
                 root_hash,
-                PackedMove::from_move(bm),
+                store_move,
                 depth.clamp(0, i32::from(i8::MAX)) as i8,
                 score_to_tt(best_score, 0),
-                eval_to_tt(root_static_eval),
+                eval_to_tt(root_unscaled_eval),
                 flag,
             );
         }
@@ -508,6 +535,7 @@ impl SearchWorker {
 
         let window = randomness as i32;
         let side = pos.turn();
+        self.plies_from_null[0] = self.root_history_len;
         self.eval_stack[0] = if pos.is_check() {
             EVAL_NONE
         } else {
@@ -532,6 +560,7 @@ impl SearchWorker {
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
             self.move_stack[0] = Some((side, mv.role(), mv.to()));
+            self.plies_from_null[1] = self.plies_from_null[0] + 1;
             self.push_nnue_move(pos, mv);
 
             // Fast null-window scout: checks whether `score(mv) >= threshold`.
@@ -609,13 +638,16 @@ impl SearchWorker {
             self.seldepth = ply as u32;
         }
         self.pv.clear_ply(ply);
+        self.killers.clear_ply(ply + 1);
 
         let hash = self.hash_stack[self.hash_stack.len() - 1];
         let in_check = pos.is_check();
 
         // Draw detection and mate-distance pruning at interior nodes.
         if ply > 0 {
-            if is_insufficient_material(pos) || self.is_repetition(hash, pos.halfmoves()) {
+            if is_insufficient_material(pos)
+                || self.is_repetition(hash, pos.halfmoves(), self.plies_from_null[ply])
+            {
                 return DRAW_SCORE;
             }
             if pos.halfmoves() >= 100 && (!in_check || !pos.legal_moves().is_empty()) {
@@ -646,10 +678,10 @@ impl SearchWorker {
                 .quiescence_inner(pos, alpha, beta, ply, is_pv, hash, in_check, tt_entry, None);
         }
 
-        let allow_tt_eval = pos.halfmoves() < 80;
+        let allow_tt_score = pos.halfmoves() < 80;
         if !is_pv
             && ply > 0
-            && allow_tt_eval
+            && allow_tt_score
             && let Some(entry) = tt_entry
             && i32::from(entry.depth) >= depth
         {
@@ -662,20 +694,22 @@ impl SearchWorker {
             }
         }
 
-        // Static evaluation (from TT cache when available), eval stack, and `improving` flag.
-        let (raw_static_eval, eval, improving) = if in_check {
+        // Static evaluation (from TT cache when available; TT stores rule-50-unscaled eval
+        // so rule-50 dampening is always applied after probing), eval stack, and `improving`.
+        let (unscaled_static_eval, eval, improving) = if in_check {
             self.eval_stack[ply] = EVAL_NONE;
             (EVAL_NONE, EVAL_NONE, false)
         } else {
-            let raw = if allow_tt_eval && let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
+            let unscaled = if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
                 i32::from(cached)
             } else {
-                self.evaluate_current(pos)
+                self.evaluate_raw(pos)
             };
+            let raw = apply_rule50_dampening(unscaled, pos.halfmoves());
             self.eval_stack[ply] = raw;
 
             let mut adjusted = raw;
-            if allow_tt_eval && let Some(entry) = tt_entry {
+            if allow_tt_score && let Some(entry) = tt_entry {
                 let tt_score = score_from_tt(entry.score, ply);
                 if tt_score.abs() < MATE_THRESHOLD {
                     let refine = match entry.flag {
@@ -697,7 +731,7 @@ impl SearchWorker {
                 false
             };
 
-            (raw, adjusted, imp)
+            (unscaled, adjusted, imp)
         };
 
         // Guard shallow static pruning in low-piece endgames so stalemate nodes are never
@@ -733,7 +767,7 @@ impl SearchWorker {
                     hash,
                     false,
                     tt_entry,
-                    Some(raw_static_eval),
+                    Some(unscaled_static_eval),
                 );
                 if self.aborted {
                     return 0;
@@ -761,6 +795,7 @@ impl SearchWorker {
             self.tt.prefetch(null_hash);
             self.hash_stack.push(null_hash);
             self.move_stack[ply] = None;
+            self.plies_from_null[ply + 1] = 0;
             self.push_nnue_null();
 
             let null_score = -self.negamax(
@@ -821,6 +856,7 @@ impl SearchWorker {
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
             self.move_stack[ply] = Some((side, mv.role(), mv.to()));
+            self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
             self.push_nnue_move(pos, mv);
 
             let score = -self.negamax(&child_pos, depth - 1, -beta, -alpha, ply + 1, is_pv, true);
@@ -858,14 +894,16 @@ impl SearchWorker {
                         self.capture_history.add(side, mv, depth);
                     }
                 }
-                self.tt.store(
-                    hash,
-                    best_move,
-                    depth.clamp(0, i32::from(i8::MAX)) as i8,
-                    score_to_tt(best_score, ply),
-                    eval_to_tt(raw_static_eval),
-                    TTFlag::LowerBound,
-                );
+                if allow_tt_score {
+                    self.tt.store(
+                        hash,
+                        best_move,
+                        depth.clamp(0, i32::from(i8::MAX)) as i8,
+                        score_to_tt(best_score, ply),
+                        eval_to_tt(unscaled_static_eval),
+                        TTFlag::LowerBound,
+                    );
+                }
                 return best_score;
             }
         }
@@ -903,6 +941,7 @@ impl SearchWorker {
         let mut quiet_count = 0usize;
         let mut tried_captures = [0usize; MAX_MOVES];
         let mut capture_count = 0usize;
+        let mut pruned_any = false;
 
         let count = legals.len().min(MAX_MOVES);
         for i in 0..count {
@@ -931,20 +970,23 @@ impl SearchWorker {
                             (3 + depth * depth) as usize
                         };
                         if quiet_searched >= lmp_limit {
+                            pruned_any = true;
                             continue;
                         }
                     }
 
-                    // Futility Pruning.
+                    // Futility Pruning (uses TT-refined eval, consistent with RFP/Razoring/NMP).
                     if depth <= 4 && alpha.abs() < MATE_THRESHOLD {
                         let fp_margin = (120 + 110 * depth) * self.margin_scale;
-                        if raw_static_eval + fp_margin <= alpha {
+                        if eval + fp_margin <= alpha {
+                            pruned_any = true;
                             continue;
                         }
                     }
 
                     // Quiet SEE Pruning at low depth.
                     if depth <= 5 && !see_ge(pos, mv, -20 * depth * depth) {
+                        pruned_any = true;
                         continue;
                     }
                 } else if mv.is_capture()
@@ -953,6 +995,7 @@ impl SearchWorker {
                     && !see_ge(pos, mv, -90 * depth)
                 {
                     // Capture SEE Pruning at low depth.
+                    pruned_any = true;
                     continue;
                 }
             }
@@ -961,6 +1004,7 @@ impl SearchWorker {
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
             self.move_stack[ply] = Some((side, mv.role(), mv.to()));
+            self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
             self.push_nnue_move(pos, mv);
 
             let score = if moves_searched == 0 {
@@ -1097,14 +1141,28 @@ impl SearchWorker {
         } else {
             TTFlag::Exact
         };
-        self.tt.store(
-            hash,
-            best_move,
-            depth.clamp(0, i32::from(i8::MAX)) as i8,
-            score_to_tt(best_score, ply),
-            eval_to_tt(raw_static_eval),
-            flag,
-        );
+
+        // Heuristic move pruning (LMP/FP/SEE) only justifies failing low at `alpha0`,
+        // not an arbitrarily lower fail-soft `best_score`.
+        if flag == TTFlag::UpperBound && pruned_any && best_score < alpha0 {
+            best_score = alpha0;
+        }
+
+        if allow_tt_score {
+            let store_move = if flag == TTFlag::UpperBound {
+                PackedMove::NONE
+            } else {
+                best_move
+            };
+            self.tt.store(
+                hash,
+                store_move,
+                depth.clamp(0, i32::from(i8::MAX)) as i8,
+                score_to_tt(best_score, ply),
+                eval_to_tt(unscaled_static_eval),
+                flag,
+            );
+        }
 
         best_score
     }
@@ -1154,12 +1212,12 @@ impl SearchWorker {
         hash: u64,
         in_check: bool,
         tt_entry: Option<TTEntry>,
-        known_eval: Option<i32>,
+        known_unscaled_eval: Option<i32>,
     ) -> i32 {
         let tt_move = tt_entry.map_or(PackedMove::NONE, |e| e.best_move);
-        let allow_tt_eval = pos.halfmoves() < 80;
+        let allow_tt_score = pos.halfmoves() < 80;
         if !is_pv
-            && allow_tt_eval
+            && allow_tt_score
             && let Some(entry) = tt_entry
             && entry.depth >= 0
         {
@@ -1173,6 +1231,7 @@ impl SearchWorker {
         }
 
         let alpha0 = alpha;
+        let mut unscaled_stand_pat = EVAL_NONE;
         let mut stand_pat = EVAL_NONE;
         let mut best_score = -INFINITY;
         let mut precomputed_legals = None;
@@ -1185,18 +1244,14 @@ impl SearchWorker {
                 return DRAW_SCORE;
             }
 
-            stand_pat = known_eval
-                .or_else(|| {
-                    allow_tt_eval
-                        .then(|| tt_entry.and_then(|e| e.static_eval))
-                        .flatten()
-                        .map(i32::from)
-                })
-                .unwrap_or_else(|| self.evaluate_current(pos));
+            unscaled_stand_pat = known_unscaled_eval
+                .or_else(|| tt_entry.and_then(|e| e.static_eval).map(i32::from))
+                .unwrap_or_else(|| self.evaluate_raw(pos));
+            stand_pat = apply_rule50_dampening(unscaled_stand_pat, pos.halfmoves());
 
             let low_piece_stalemate_risk = (2..=3).contains(&own) && board.occupied().count() <= 6;
             if stand_pat >= beta {
-                if low_piece_stalemate_risk && beta < 0 && pos.legal_moves().is_empty() {
+                if low_piece_stalemate_risk && pos.legal_moves().is_empty() {
                     return DRAW_SCORE;
                 }
                 return stand_pat;
@@ -1309,14 +1364,21 @@ impl SearchWorker {
         } else {
             TTFlag::Exact
         };
-        self.tt.store(
-            hash,
-            best_move,
-            0,
-            score_to_tt(best_score, ply),
-            eval_to_tt(stand_pat),
-            flag,
-        );
+        if allow_tt_score {
+            let store_move = if flag == TTFlag::UpperBound {
+                PackedMove::NONE
+            } else {
+                best_move
+            };
+            self.tt.store(
+                hash,
+                store_move,
+                0,
+                score_to_tt(best_score, ply),
+                eval_to_tt(unscaled_stand_pat),
+                flag,
+            );
+        }
 
         best_score
     }
@@ -1380,5 +1442,69 @@ fn gives_direct_check(pos: &Chess, mv: &Move) -> bool {
         Role::Rook => attacks::rook_attacks(to, occ).contains(them_king),
         Role::Queen => attacks::queen_attacks(to, occ).contains(them_king),
         Role::King => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repetition_scan_never_crosses_null_move_boundary() {
+        let root = Chess::default();
+        let root_hash = position_hash(&root);
+        let tt = Arc::new(TranspositionTable::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let nodes = Arc::new(AtomicU64::new(0));
+
+        let mut w = SearchWorker::new(
+            tt,
+            Evaluator::new(),
+            &root,
+            &[],
+            root_hash,
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            nodes,
+        );
+
+        // Normal search path: [root_hash, h1, root_hash] -> repetition at plies_from_null = 2.
+        w.hash_stack.push(0x1111);
+        w.hash_stack.push(root_hash);
+        assert!(w.is_repetition(root_hash, 10, 2));
+
+        // After a null move at ply 2 -> hash_stack = [root_hash, h1, root_hash, null_hash].
+        // Immediately after null move (plies_from_null = 0): must not trigger repetition.
+        let null_hash = 0x2222;
+        w.hash_stack.push(null_hash);
+        assert!(!w.is_repetition(0x1111, 10, 0));
+
+        // 1 normal move after null move (plies_from_null = 1):
+        // hash_stack = [root_hash, h1, root_hash, null_hash, root_hash].
+        // len - 3 points to `root_hash` BEFORE the null move — must NOT cross the null move!
+        w.hash_stack.push(root_hash);
+        assert!(!w.is_repetition(root_hash, 10, 1));
+
+        // 2 normal moves after null move (plies_from_null = 2):
+        // Repeating `null_hash` within the null subtree IS detected,
+        // while matching a pre-null hash 4 plies back is blocked.
+        w.hash_stack.push(null_hash);
+        assert!(w.is_repetition(null_hash, 10, 2));
+
+        // 3 normal moves after null move (plies_from_null = 3):
+        // hash_stack = [root_hash(0), 0x1111(1), root_hash(2), null_hash(3), 0x4444(4), 0x3333(5), root_hash(6)].
+        // Pre-null `root_hash` at index 2 is 4 plies back (> 3) and must NOT match.
+        w.hash_stack.truncate(4);
+        w.hash_stack.push(0x4444);
+        w.hash_stack.push(0x3333);
+        w.hash_stack.push(root_hash);
+        assert!(!w.is_repetition(root_hash, 10, 3));
     }
 }

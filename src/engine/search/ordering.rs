@@ -15,10 +15,10 @@ const TT_MOVE_SCORE: i32 = 1_000_000;
 const CAPTURE_PROMO_BASE: i32 = 500_000;
 const QUIET_PROMO_BASE: i32 = 400_000;
 const GOOD_CAPTURE_BASE: i32 = 200_000;
-const QUIET_UNDERPROMO_BASE: i32 = 110_000;
 const KILLER_PRIMARY_SCORE: i32 = 90_000;
 const KILLER_SECONDARY_SCORE: i32 = 80_000;
 const COUNTERMOVE_SCORE: i32 = 70_000;
+const QUIET_UNDERPROMO_BASE: i32 = 50_000;
 const BAD_CAPTURE_BASE: i32 = -100_000;
 const MAX_HISTORY: i32 = 16_384;
 
@@ -51,6 +51,13 @@ impl KillerMoves {
     pub(super) const fn new() -> Self {
         Self {
             moves: [[PackedMove::NONE; 2]; MAX_PLY],
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_ply(&mut self, ply: usize) {
+        if ply < MAX_PLY {
+            self.moves[ply] = [PackedMove::NONE; 2];
         }
     }
 

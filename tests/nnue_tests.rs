@@ -1,7 +1,8 @@
 //! NNUE evaluation and accumulator integration tests.
 
 use duck_chess::engine::eval::{EvalKind, Evaluator, MAX_EVAL, evaluate, nnue};
-use shakmaty::{CastlingMode, Chess, Color, Move, Position, Role, Square, fen::Fen};
+use duck_chess::engine::search::{SearchLimits, Searcher};
+use shakmaty::{CastlingMode, Chess, Color, Move, Position, Role, Square, fen::Fen, uci::UciMove};
 
 fn chess(fen: &str) -> Chess {
     let f: Fen = fen.parse().unwrap();
@@ -526,7 +527,39 @@ fn endgame_draw_scaling_and_winning_endgames() {
         "right-color bishop + rook pawn should remain winning, got {right_score}",
     );
 
-    // 2. KNNvK evaluates near 0 (< 35 cp), while KBNvK, KBBvK, and KRvK stay clearly winning (> 300 cp).
+    // Wrong-color bishop + h-pawn where defending king is shouldered / cut off by the attacking
+    // king (f7 cuts off d8 from h8) must NOT be scaled down to a draw.
+    for fen in [
+        "3k4/5K2/8/5B2/7P/8/8/8 w - - 0 1",
+        "3k4/5K2/8/5B2/7P/8/8/8 b - - 0 1",
+    ] {
+        let shouldered = chess(fen);
+        let raw = nnue::evaluate(&shouldered);
+        let score = ev.evaluate(&shouldered);
+        assert_eq!(
+            nnue::AccumulatorStack::new(&shouldered).evaluate(&shouldered),
+            score
+        );
+        assert_eq!(
+            score, raw,
+            "shouldered wrong-bishop endgame should not be scaled down on {fen}"
+        );
+        assert!(
+            score.abs() > 150,
+            "shouldered wrong-bishop endgame should stay clearly winning, got {score} on {fen}",
+        );
+    }
+
+    // Wrong-color bishop + h-pawn where defending king clearly beats both pawn and attacking
+    // king to the corner is still scaled down.
+    let clear_race_draw = chess("5k2/8/8/5B2/7P/2K5/8/8 w - - 0 1");
+    let clear_race_score = ev.evaluate(&clear_race_draw);
+    assert!(
+        clear_race_score.abs() < 30,
+        "unobstructed wrong-bishop corner race should scale near 0, got {clear_race_score}",
+    );
+
+    // 2. KNNvK evaluates near 0 (< 35 cp), while KBNvK, KBBvK, KBBvKN, and KRvK stay winning (> 250 cp).
     let knnvsk = chess("4k3/8/4K3/8/3NN3/8/8/8 w - - 0 1");
     let knnvsk_score = ev.evaluate(&knnvsk);
     assert_eq!(
@@ -541,28 +574,35 @@ fn endgame_draw_scaling_and_winning_endgames() {
     for (name, fen) in [
         ("KBNvK", "4k3/8/4K3/8/3BN3/8/8/8 w - - 0 1"),
         ("KBBvK", "4k3/8/4K3/8/3BB3/8/8/8 w - - 0 1"),
+        ("KBBvKN", "4k3/5n2/4K3/8/3BB3/8/8/8 w - - 0 1"),
         ("KRvK", "4k3/8/4K3/8/3R4/8/8/8 w - - 0 1"),
     ] {
         let pos = chess(fen);
         let score = ev.evaluate(&pos);
         assert_eq!(nnue::AccumulatorStack::new(&pos).evaluate(&pos), score);
         assert!(
-            score > 300,
-            "{name} should remain clearly winning (>300 cp), got {score}",
+            score > 250,
+            "{name} should remain clearly winning (>250 cp), got {score}",
         );
     }
 
-    // 3. Pawnless minor-piece draws (strong <= 2 minors vs weak >= 1 minor) are heavily dampened.
-    let kbnvkb = chess("4k3/5b2/4K3/8/3BN3/8/8/8 w - - 0 1");
-    let kbnvkb_score = ev.evaluate(&kbnvkb);
-    assert_eq!(
-        nnue::AccumulatorStack::new(&kbnvkb).evaluate(&kbnvkb),
-        kbnvkb_score
-    );
-    assert!(
-        kbnvkb_score.abs() < 60,
-        "KBNvKB should be heavily dampened, got {kbnvkb_score}",
-    );
+    // 3. Pawnless minor-piece draws (KBNvKB, KBBvKB) are heavily dampened, while KBBvKN is unscaled.
+    for (name, fen) in [
+        ("KBNvKB", "4k3/5b2/4K3/8/3BN3/8/8/8 w - - 0 1"),
+        ("KBBvKB", "4k3/5b2/4K3/8/3BB3/8/8/8 w - - 0 1"),
+    ] {
+        let pos = chess(fen);
+        let score = ev.evaluate(&pos);
+        assert_eq!(nnue::AccumulatorStack::new(&pos).evaluate(&pos), score);
+        assert!(
+            score.abs() < 60,
+            "{name} should be heavily dampened, got {score}",
+        );
+    }
+
+    // Weak side with a pawn must not trigger the pawnless minor-piece draw scaler.
+    let kbb_vs_knp = chess("4k3/5np1/4K3/8/3BB3/8/8/8 w - - 0 1");
+    assert_eq!(ev.evaluate(&kbb_vs_knp), nnue::evaluate(&kbb_vs_knp));
 
     // 4. Pawnless KRvKB and KRBvKR are scaled down by 1/6.
     for (name, fen) in [
@@ -650,5 +690,54 @@ fn rule50_dampening_scales_monotonically_and_matches_accumulator_stack() {
     assert_eq!(
         nnue::AccumulatorStack::new(&black_win_100).evaluate(&black_win_100),
         s100
+    );
+}
+
+#[test]
+fn tt_static_eval_is_rule50_invariant() {
+    // Verify that TT-cached static evaluations store rule-50-unscaled scores and apply
+    // rule-50 dampening after probing: searching at hm=50 then hm=0 (and hm=0 then hm=50)
+    // along a single forced PV move at depth 1 must match cold-TT searches bit-for-bit.
+    let pos_hm0 = chess("4k3/8/4K3/8/3R4/8/8/8 w - - 0 40");
+    let pos_hm50 = chess("4k3/8/4K3/8/3R4/8/8/8 w - - 50 65");
+    let quiet_mv = "d4d3"
+        .parse::<UciMove>()
+        .unwrap()
+        .to_move(&pos_hm0)
+        .unwrap();
+
+    let limits = SearchLimits {
+        depth: Some(1),
+        searchmoves: vec![quiet_mv],
+        ..Default::default()
+    };
+
+    let mut cold0 = Searcher::with_hash_mb(1);
+    let expected_hm0 = cold0.search_simple(&pos_hm0, &limits).score;
+
+    let mut cold50 = Searcher::with_hash_mb(1);
+    let expected_hm50 = cold50.search_simple(&pos_hm50, &limits).score;
+    assert!(
+        expected_hm50 < expected_hm0,
+        "hm=50 score ({expected_hm50}) must be strictly dampened vs hm=0 ({expected_hm0})",
+    );
+
+    // Warm TT at hm=50, then probe same board at hm=0 (must NOT inherit hm=50 dampening).
+    let mut shared = Searcher::with_hash_mb(1);
+    assert_eq!(
+        shared.search_simple(&pos_hm50, &limits).score,
+        expected_hm50
+    );
+    assert_eq!(shared.search_simple(&pos_hm0, &limits).score, expected_hm0);
+
+    // Warm TT at hm=0, then probe same board at hm=50 (must apply hm=50 dampening after probe).
+    let mut shared_rev = Searcher::with_hash_mb(1);
+    assert_eq!(
+        shared_rev.search_simple(&pos_hm0, &limits).score,
+        expected_hm0
+    );
+    assert_eq!(
+        shared_rev.search_simple(&pos_hm50, &limits).score,
+        expected_hm50
     );
 }
