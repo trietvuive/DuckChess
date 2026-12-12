@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use shakmaty::{Bitboard, Chess, Color, Move, Position, Rank, Role, Square, attacks};
+use shakmaty::{Bitboard, Chess, Color, Move, Position, Rank, Role, attacks};
 
 use crate::engine::eval::nnue::AccumulatorStack;
 use crate::engine::eval::{
@@ -18,8 +18,8 @@ use crate::engine::tt::{PackedMove, TTEntry, TTFlag, TranspositionTable};
 
 use super::corrhist::{CorrHashStack, CorrKeys, CorrectionHistory};
 use super::ordering::{
-    CaptureHistory, CounterMoveTable, HistoryTable, KillerMoves, MAX_MOVES, captured_role,
-    pick_next_move, promotion_role, score_moves, score_tactical_move,
+    CaptureHistory, ContHistory, CounterMoveTable, HistoryTable, KillerMoves, MAX_MOVES, PrevMove,
+    captured_role, history_bonus, pick_next_move, promotion_role, score_moves, score_tactical_move,
 };
 use super::pv::PvTable;
 use super::see::see_ge;
@@ -73,12 +73,13 @@ pub(super) struct SearchWorker {
     pub(super) killers: KillerMoves,
     pub(super) countermoves: CounterMoveTable,
     pub(super) history: HistoryTable,
+    pub(super) cont_history: ContHistory,
     pub(super) capture_history: CaptureHistory,
     pub(super) corr_hist: Box<CorrectionHistory>,
     pub(super) corr_hash_stack: CorrHashStack,
     pub(super) pv: PvTable,
     pub(super) eval_stack: [i32; MAX_PLY + 2],
-    pub(super) move_stack: [Option<(Color, Role, Square)>; MAX_PLY + 2],
+    pub(super) move_stack: [Option<PrevMove>; MAX_PLY + 2],
     pub(super) plies_from_null: [usize; MAX_PLY + 2],
     pub(super) hash_stack: Vec<u64>,
     pub(super) root_history_len: usize,
@@ -152,6 +153,7 @@ impl SearchWorker {
             killers: KillerMoves::new(),
             countermoves: CounterMoveTable::new(),
             history: HistoryTable::new(),
+            cont_history: ContHistory::new(),
             capture_history: CaptureHistory::new(),
             corr_hist,
             corr_hash_stack: CorrHashStack::new(root_pos),
@@ -229,6 +231,33 @@ impl SearchWorker {
         if let Some(ref mut stack) = self.nnue_stack {
             stack.pop();
         }
+    }
+
+    #[inline]
+    fn quiet_history_score(
+        &self,
+        side: Color,
+        mv: &Move,
+        prev1: Option<PrevMove>,
+        prev2: Option<PrevMove>,
+    ) -> i32 {
+        self.history.get(side, mv)
+            + self.cont_history.get(side, prev1, mv)
+            + self.cont_history.get(side, prev2, mv)
+    }
+
+    #[inline]
+    fn update_quiet_history(
+        &mut self,
+        side: Color,
+        mv: &Move,
+        prev1: Option<PrevMove>,
+        prev2: Option<PrevMove>,
+        delta: i32,
+    ) {
+        self.history.update(side, mv, delta);
+        self.cont_history.update(side, prev1, mv, delta);
+        self.cont_history.update(side, prev2, mv, delta);
     }
 
     /// Flush any uncounted local nodes into the shared atomic counter.
@@ -352,6 +381,7 @@ impl SearchWorker {
         let beta = window.beta;
         self.pv.clear_ply(0);
         self.killers.clear_ply(1);
+        self.move_stack[0] = None;
         self.plies_from_null[0] = self.root_history_len;
         if self.poll_limits() {
             return RootOutcome {
@@ -407,6 +437,9 @@ impl SearchWorker {
             &self.killers,
             PackedMove::NONE,
             &self.history,
+            &self.cont_history,
+            None,
+            None,
             &self.capture_history,
         );
 
@@ -434,7 +467,7 @@ impl SearchWorker {
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
-            self.move_stack[0] = Some((side, mv.role(), mv.to()));
+            self.move_stack[0] = Some(prev_move_of(side, &mv));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
             self.push_nnue_move(pos, &mv);
 
@@ -573,6 +606,7 @@ impl SearchWorker {
 
         let window = randomness as i32;
         let side = pos.turn();
+        self.move_stack[0] = None;
         self.plies_from_null[0] = self.root_history_len;
         self.eval_stack[0] = if pos.is_check() {
             EVAL_NONE
@@ -597,7 +631,7 @@ impl SearchWorker {
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
-            self.move_stack[0] = Some((side, mv.role(), mv.to()));
+            self.move_stack[0] = Some(prev_move_of(side, mv));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
             self.push_nnue_move(pos, mv);
 
@@ -870,12 +904,17 @@ impl SearchWorker {
 
         let alpha0 = alpha;
         let side = pos.turn();
-        let prev_move = if ply > 0 {
+        let prev1 = if ply >= 1 {
             self.move_stack[ply - 1]
         } else {
             None
         };
-        let countermove = prev_move.map_or(PackedMove::NONE, |(c, r, sq)| {
+        let prev2 = if ply >= 2 {
+            self.move_stack[ply - 2]
+        } else {
+            None
+        };
+        let countermove = prev1.map_or(PackedMove::NONE, |(c, r, sq)| {
             self.countermoves.get(c, r, sq)
         });
 
@@ -896,7 +935,7 @@ impl SearchWorker {
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
-            self.move_stack[ply] = Some((side, mv.role(), mv.to()));
+            self.move_stack[ply] = Some(prev_move_of(side, mv));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
             self.push_nnue_move(pos, mv);
 
@@ -926,14 +965,15 @@ impl SearchWorker {
 
             if alpha >= beta {
                 if !in_check {
+                    let bonus = history_bonus(depth);
                     if is_quiet {
                         self.killers.add(packed, ply);
-                        self.history.add(side, mv, depth);
-                        if let Some((pc, pr, psq)) = prev_move {
+                        self.update_quiet_history(side, mv, prev1, prev2, bonus);
+                        if let Some((pc, pr, psq)) = prev1 {
                             self.countermoves.set(pc, pr, psq, packed);
                         }
                     } else if mv.is_capture() {
-                        self.capture_history.add(side, mv, depth);
+                        self.capture_history.update(side, mv, bonus);
                     }
                 }
                 if allow_tt_score {
@@ -989,6 +1029,9 @@ impl SearchWorker {
             &self.killers,
             countermove,
             &self.history,
+            &self.cont_history,
+            prev1,
+            prev2,
             &self.capture_history,
         );
 
@@ -1058,7 +1101,7 @@ impl SearchWorker {
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
-            self.move_stack[ply] = Some((side, mv.role(), mv.to()));
+            self.move_stack[ply] = Some(prev_move_of(side, mv));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
             self.push_nnue_move(pos, mv);
 
@@ -1080,8 +1123,8 @@ impl SearchWorker {
                         if is_killer_or_counter {
                             r -= 1;
                         }
-                        let hist = self.history.get(side, mv);
-                        r -= (hist / 4096).clamp(-2, 2);
+                        let total_hist = self.quiet_history_score(side, mv, prev1, prev2);
+                        r -= (total_hist / 6144).clamp(-2, 2);
                         r.clamp(0, depth - 2)
                     } else {
                         0
@@ -1150,32 +1193,38 @@ impl SearchWorker {
 
             if alpha >= beta {
                 if !in_check {
+                    let bonus = history_bonus(depth);
                     if is_quiet {
                         self.killers.add(packed, ply);
-                        self.history.add(side, mv, depth);
-                        if let Some((pc, pr, psq)) = prev_move {
+                        self.update_quiet_history(side, mv, prev1, prev2, bonus);
+                        if let Some((pc, pr, psq)) = prev1 {
                             self.countermoves.set(pc, pr, psq, packed);
                         }
                         if let Some(ref tt_mv) = searched_tt_mv
                             && !tt_mv.is_capture()
                             && !tt_mv.is_promotion()
                         {
-                            self.history.penalize(side, tt_mv, depth);
+                            self.update_quiet_history(side, tt_mv, prev1, prev2, -bonus);
                         }
                         for &prev_idx in &tried_quiets[..quiet_count] {
-                            self.history.penalize(side, &legals[prev_idx], depth);
+                            self.update_quiet_history(
+                                side,
+                                &legals[prev_idx],
+                                prev1,
+                                prev2,
+                                -bonus,
+                            );
                         }
                     } else if mv.is_capture() {
-                        self.capture_history.add(side, mv, depth);
+                        self.capture_history.update(side, mv, bonus);
                     }
                     if let Some(ref tt_mv) = searched_tt_mv
                         && tt_mv.is_capture()
                     {
-                        self.capture_history.penalize(side, tt_mv, depth);
+                        self.capture_history.update(side, tt_mv, -bonus);
                     }
                     for &prev_idx in &tried_captures[..capture_count] {
-                        self.capture_history
-                            .penalize(side, &legals[prev_idx], depth);
+                        self.capture_history.update(side, &legals[prev_idx], -bonus);
                     }
                 }
                 break;
@@ -1461,6 +1510,15 @@ impl SearchWorker {
 }
 
 #[inline]
+fn prev_move_of(side: Color, mv: &Move) -> PrevMove {
+    (
+        side,
+        promotion_role(mv).unwrap_or_else(|| mv.role()),
+        mv.to(),
+    )
+}
+
+#[inline]
 fn is_lone_king_stalemate(pos: &Chess) -> bool {
     let board = pos.board();
     let us = pos.turn();
@@ -1532,6 +1590,8 @@ fn gives_direct_check(pos: &Chess, mv: &Move) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use shakmaty::Square;
+
     use super::*;
 
     #[test]
@@ -1592,5 +1652,66 @@ mod tests {
         w.hash_stack.push(0x3333);
         w.hash_stack.push(root_hash);
         assert!(!w.is_repetition(root_hash, 10, 3));
+    }
+
+    #[test]
+    fn cont_history_tracks_1ply_2ply_and_resets_across_null_move() {
+        let root = Chess::default();
+        let root_hash = position_hash(&root);
+        let tt = Arc::new(TranspositionTable::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let nodes = Arc::new(AtomicU64::new(0));
+
+        let mut w = SearchWorker::new(
+            tt,
+            Evaluator::new(),
+            &root,
+            &[],
+            root_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            nodes,
+        );
+
+        let e2e4 = root
+            .legal_moves()
+            .into_iter()
+            .find(|m| m.from() == Some(Square::E2) && m.to() == Square::E4)
+            .unwrap();
+        let g1f3 = root
+            .legal_moves()
+            .into_iter()
+            .find(|m| m.from() == Some(Square::G1) && m.to() == Square::F3)
+            .unwrap();
+
+        let prev1 = Some((Color::Black, Role::Pawn, Square::E5));
+        let prev2 = Some((Color::White, Role::Pawn, Square::E4));
+
+        w.update_quiet_history(Color::White, &g1f3, prev1, prev2, 1_000);
+        // Main + 1-ply + 2-ply = 3 * 1000.
+        assert_eq!(
+            w.quiet_history_score(Color::White, &g1f3, prev1, prev2),
+            3_000
+        );
+        // After a null move at ply - 1, prev1 is None -> only main + 2-ply remain.
+        assert_eq!(
+            w.quiet_history_score(Color::White, &g1f3, None, prev2),
+            2_000
+        );
+        // At root (prev1 = None, prev2 = None) -> only main history remains.
+        assert_eq!(
+            w.quiet_history_score(Color::White, &g1f3, None, None),
+            1_000
+        );
+        // Unrelated move remains 0.
+        assert_eq!(w.quiet_history_score(Color::White, &e2e4, prev1, prev2), 0);
     }
 }

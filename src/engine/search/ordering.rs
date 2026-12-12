@@ -1,5 +1,6 @@
 //! Move ordering: TT move, SEE-partitioned captures with capture history, promotions,
-//! compact killer moves, countermoves, and gravity quiet history.
+//! compact killer moves, countermoves, gravity quiet history, and 1-ply/2-ply
+//! continuation history.
 
 use shakmaty::{Chess, Color, Move, MoveList, Position, Role, Square};
 
@@ -21,6 +22,29 @@ const COUNTERMOVE_SCORE: i32 = 70_000;
 const QUIET_UNDERPROMO_BASE: i32 = 50_000;
 const BAD_CAPTURE_BASE: i32 = -100_000;
 const MAX_HISTORY: i32 = 16_384;
+const MAX_HISTORY_BONUS: i32 = 2_500;
+const CONT_SLOTS: usize = 24 * 64;
+
+/// Previous move context stored per ply for countermoves and continuation history.
+pub(super) type PrevMove = (Color, Role, Square);
+
+/// Per-`(prev_piece, prev_to)` continuation history slice indexed by `[cur_role][cur_to]`.
+type PieceToHistory = [[i16; 64]; 6];
+
+/// Depth-scaled history bonus/malus magnitude calibrated to `MAX_HISTORY = 16_384`.
+#[inline]
+pub(super) fn history_bonus(depth: i32) -> i32 {
+    (300 * depth - 250).clamp(0, MAX_HISTORY_BONUS)
+}
+
+/// Apply Stockfish-style gravity update so entries stay strictly within `[-MAX_HISTORY, MAX_HISTORY]`.
+#[inline]
+fn apply_gravity(entry: &mut i16, delta: i32) {
+    let clamped = delta.clamp(-MAX_HISTORY, MAX_HISTORY);
+    let cur = i32::from(*entry);
+    let updated = cur + clamped - (cur * clamped.abs()) / MAX_HISTORY;
+    *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
+}
 
 #[inline]
 const fn color_idx(color: Color) -> usize {
@@ -130,26 +154,13 @@ impl HistoryTable {
         }
     }
 
-    pub(super) fn add(&mut self, color: Color, mv: &Move, depth: i32) {
+    #[inline]
+    pub(super) fn update(&mut self, color: Color, mv: &Move, delta: i32) {
         let Some(from) = mv.from() else {
             return;
         };
-        let bonus = (depth * depth).min(400);
         let entry = &mut self.table[color_idx(color)][from as usize][mv.to() as usize];
-        let cur = i32::from(*entry);
-        let updated = cur + bonus - (cur * bonus) / MAX_HISTORY;
-        *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
-    }
-
-    pub(super) fn penalize(&mut self, color: Color, mv: &Move, depth: i32) {
-        let Some(from) = mv.from() else {
-            return;
-        };
-        let penalty = (depth * depth).min(400);
-        let entry = &mut self.table[color_idx(color)][from as usize][mv.to() as usize];
-        let cur = i32::from(*entry);
-        let updated = cur - penalty - (cur * penalty) / MAX_HISTORY;
-        *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
+        apply_gravity(entry, delta);
     }
 
     #[inline]
@@ -158,6 +169,64 @@ impl HistoryTable {
             return 0;
         };
         i32::from(self.table[color_idx(color)][from as usize][mv.to() as usize])
+    }
+}
+
+/// Heap-allocated 1-ply & 2-ply continuation history table (`~1.125 MiB`).
+///
+/// Indexed by `(cur_color, prev_color, prev_role, prev_to, cur_role, cur_to)` so
+/// 1-ply (`prev_color == !cur_color`) and 2-ply (`prev_color == cur_color`)
+/// occupy completely disjoint quadrants for both White and Black, while each
+/// `(cur_color, prev)` lookup yields a compact 768-byte `[[i16; 64]; 6]` slice.
+pub(super) struct ContHistory {
+    table: Box<[PieceToHistory]>,
+}
+
+impl ContHistory {
+    pub(super) fn new() -> Self {
+        Self {
+            table: vec![[[0i16; 64]; 6]; CONT_SLOTS].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    const fn slot(cur_color: Color, prev_color: Color, prev_role: Role, prev_to: Square) -> usize {
+        let prev_piece = color_idx(prev_color) * 6 + role_idx(prev_role);
+        (color_idx(cur_color) * 12 + prev_piece) * 64 + prev_to as usize
+    }
+
+    #[inline]
+    pub(super) fn subtable(
+        &self,
+        cur_color: Color,
+        prev: Option<PrevMove>,
+    ) -> Option<&PieceToHistory> {
+        let (prev_color, prev_role, prev_to) = prev?;
+        Some(&self.table[Self::slot(cur_color, prev_color, prev_role, prev_to)])
+    }
+
+    #[inline]
+    pub(super) fn get(&self, cur_color: Color, prev: Option<PrevMove>, mv: &Move) -> i32 {
+        let Some(sub) = self.subtable(cur_color, prev) else {
+            return 0;
+        };
+        i32::from(sub[role_idx(mv.role())][mv.to() as usize])
+    }
+
+    #[inline]
+    pub(super) fn update(
+        &mut self,
+        cur_color: Color,
+        prev: Option<PrevMove>,
+        mv: &Move,
+        delta: i32,
+    ) {
+        let Some((prev_color, prev_role, prev_to)) = prev else {
+            return;
+        };
+        let slot = Self::slot(cur_color, prev_color, prev_role, prev_to);
+        let entry = &mut self.table[slot][role_idx(mv.role())][mv.to() as usize];
+        apply_gravity(entry, delta);
     }
 }
 
@@ -173,28 +242,14 @@ impl CaptureHistory {
         }
     }
 
-    pub(super) fn add(&mut self, color: Color, mv: &Move, depth: i32) {
+    #[inline]
+    pub(super) fn update(&mut self, color: Color, mv: &Move, delta: i32) {
         let Some(victim) = captured_role(mv) else {
             return;
         };
-        let bonus = (depth * depth).min(400);
         let entry = &mut self.table[color_idx(color)][role_idx(mv.role())][mv.to() as usize]
             [role_idx(victim)];
-        let cur = i32::from(*entry);
-        let updated = cur + bonus - (cur * bonus) / MAX_HISTORY;
-        *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
-    }
-
-    pub(super) fn penalize(&mut self, color: Color, mv: &Move, depth: i32) {
-        let Some(victim) = captured_role(mv) else {
-            return;
-        };
-        let penalty = (depth * depth).min(400);
-        let entry = &mut self.table[color_idx(color)][role_idx(mv.role())][mv.to() as usize]
-            [role_idx(victim)];
-        let cur = i32::from(*entry);
-        let updated = cur - penalty - (cur * penalty) / MAX_HISTORY;
-        *entry = updated.clamp(-MAX_HISTORY, MAX_HISTORY) as i16;
+        apply_gravity(entry, delta);
     }
 
     #[inline]
@@ -251,9 +306,14 @@ pub(super) fn score_moves(
     killers: &KillerMoves,
     countermove: PackedMove,
     history: &HistoryTable,
+    cont_history: &ContHistory,
+    prev1: Option<PrevMove>,
+    prev2: Option<PrevMove>,
     capture_history: &CaptureHistory,
 ) {
     let color = pos.turn();
+    let sub1 = cont_history.subtable(color, prev1);
+    let sub2 = cont_history.subtable(color, prev2);
     let count = legals.len().min(MAX_MOVES);
     for i in 0..count {
         let mv = &legals[i];
@@ -284,7 +344,11 @@ pub(super) fn score_moves(
         } else if !countermove.is_none() && packed == countermove {
             COUNTERMOVE_SCORE
         } else {
-            history.get(color, mv)
+            let r = role_idx(mv.role());
+            let to = mv.to() as usize;
+            let c1 = sub1.map_or(0, |t| i32::from(t[r][to]));
+            let c2 = sub2.map_or(0, |t| i32::from(t[r][to]));
+            history.get(color, mv) + c1 + c2
         };
     }
 }
@@ -329,5 +393,158 @@ pub(super) fn pick_next_move(legals: &mut MoveList, scores: &mut [i32; MAX_MOVES
     if best_idx != start {
         legals.swap(start, best_idx);
         scores.swap(start, best_idx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shakmaty::{CastlingMode, fen::Fen, uci::UciMove};
+
+    use super::*;
+
+    fn uci(pos: &Chess, s: &str) -> Move {
+        s.parse::<UciMove>().unwrap().to_move(pos).unwrap()
+    }
+
+    #[test]
+    fn history_bonus_scaling_and_clamp() {
+        assert_eq!(history_bonus(0), 0);
+        assert_eq!(history_bonus(-3), 0);
+        assert_eq!(history_bonus(1), 50);
+        assert_eq!(history_bonus(2), 350);
+        assert_eq!(history_bonus(5), 1_250);
+        assert_eq!(history_bonus(9), 2_450);
+        assert_eq!(history_bonus(10), MAX_HISTORY_BONUS);
+        assert_eq!(history_bonus(30), MAX_HISTORY_BONUS);
+    }
+
+    #[test]
+    fn history_and_capture_history_gravity_bounds() {
+        let pos = Chess::default();
+        let e2e4 = uci(&pos, "e2e4");
+        let mut hist = HistoryTable::new();
+
+        for _ in 0..200 {
+            hist.update(Color::White, &e2e4, history_bonus(12));
+        }
+        let peak = hist.get(Color::White, &e2e4);
+        assert!(
+            peak > MAX_HISTORY - 100,
+            "expected saturation near MAX_HISTORY, got {peak}"
+        );
+        assert!(peak <= MAX_HISTORY);
+
+        for _ in 0..200 {
+            hist.update(Color::White, &e2e4, -history_bonus(12));
+        }
+        let trough = hist.get(Color::White, &e2e4);
+        assert!(
+            trough < -MAX_HISTORY + 100,
+            "expected saturation near -MAX_HISTORY, got {trough}"
+        );
+        assert!(trough >= -MAX_HISTORY);
+
+        // Capture history gravity bounds.
+        let cap_pos: Chess = "4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let exd5 = uci(&cap_pos, "e4d5");
+        let mut cap_hist = CaptureHistory::new();
+        for _ in 0..200 {
+            cap_hist.update(Color::White, &exd5, history_bonus(12));
+        }
+        assert!(cap_hist.get(Color::White, &exd5) <= MAX_HISTORY);
+        assert!(cap_hist.get(Color::White, &exd5) > MAX_HISTORY - 100);
+
+        for _ in 0..200 {
+            cap_hist.update(Color::White, &exd5, -history_bonus(12));
+        }
+        assert!(cap_hist.get(Color::White, &exd5) >= -MAX_HISTORY);
+        assert!(cap_hist.get(Color::White, &exd5) < -MAX_HISTORY + 100);
+    }
+
+    #[test]
+    fn cont_history_disjoint_quadrants_gravity_and_null_reset() {
+        let pos = Chess::default();
+        let nf3 = uci(&pos, "g1f3");
+        let mut cont = ContHistory::new();
+
+        // None (root or null move) always reads 0 and ignores updates.
+        assert_eq!(cont.get(Color::White, None, &nf3), 0);
+        cont.update(Color::White, None, &nf3, 2_000);
+        assert_eq!(cont.get(Color::White, None, &nf3), 0);
+
+        // Same `(prev_role, prev_to)` across all 4 quadrants must be completely disjoint:
+        // (White 1-ply after Black, White 2-ply after White, Black 1-ply after White, Black 2-ply after Black).
+        let prev_white = Some((Color::White, Role::Pawn, Square::E4));
+        let prev_black = Some((Color::Black, Role::Pawn, Square::E4));
+
+        cont.update(Color::White, prev_black, &nf3, 1_100); // White 1-ply
+        cont.update(Color::White, prev_white, &nf3, -700); // White 2-ply
+        cont.update(Color::Black, prev_white, &nf3, 1_900); // Black 1-ply
+        cont.update(Color::Black, prev_black, &nf3, -1_500); // Black 2-ply
+
+        assert_eq!(cont.get(Color::White, prev_black, &nf3), 1_100);
+        assert_eq!(cont.get(Color::White, prev_white, &nf3), -700);
+        assert_eq!(cont.get(Color::Black, prev_white, &nf3), 1_900);
+        assert_eq!(cont.get(Color::Black, prev_black, &nf3), -1_500);
+
+        // Gravity saturation stays strictly within [-MAX_HISTORY, MAX_HISTORY].
+        for _ in 0..200 {
+            cont.update(Color::White, prev_black, &nf3, MAX_HISTORY_BONUS);
+        }
+        assert!(cont.get(Color::White, prev_black, &nf3) <= MAX_HISTORY);
+        assert!(cont.get(Color::White, prev_black, &nf3) > MAX_HISTORY - 100);
+    }
+
+    #[test]
+    fn score_moves_combines_history_and_cont_history_within_tier_bounds() {
+        let pos = Chess::default();
+        let legals = pos.legal_moves();
+        let e2e4 = uci(&pos, "e2e4");
+        let d2d4 = uci(&pos, "d2d4");
+
+        let mut hist = HistoryTable::new();
+        let mut cont = ContHistory::new();
+        let cap_hist = CaptureHistory::new();
+        let killers = KillerMoves::new();
+
+        let prev1 = Some((Color::Black, Role::Pawn, Square::E5));
+        let prev2 = Some((Color::White, Role::Knight, Square::F3));
+
+        // Saturate e2e4 positively and d2d4 negatively across all three tables.
+        for _ in 0..200 {
+            hist.update(Color::White, &e2e4, MAX_HISTORY_BONUS);
+            cont.update(Color::White, prev1, &e2e4, MAX_HISTORY_BONUS);
+            cont.update(Color::White, prev2, &e2e4, MAX_HISTORY_BONUS);
+
+            hist.update(Color::White, &d2d4, -MAX_HISTORY_BONUS);
+            cont.update(Color::White, prev1, &d2d4, -MAX_HISTORY_BONUS);
+            cont.update(Color::White, prev2, &d2d4, -MAX_HISTORY_BONUS);
+        }
+
+        let mut scores = [0i32; MAX_MOVES];
+        score_moves(
+            &pos,
+            &legals,
+            &mut scores,
+            PackedMove::NONE,
+            2,
+            &killers,
+            PackedMove::NONE,
+            &hist,
+            &cont,
+            prev1,
+            prev2,
+            &cap_hist,
+        );
+
+        let e4_idx = legals.iter().position(|m| m == &e2e4).unwrap();
+        let d4_idx = legals.iter().position(|m| m == &d2d4).unwrap();
+
+        assert!(scores[e4_idx] > 45_000 && scores[e4_idx] < QUIET_UNDERPROMO_BASE);
+        assert!(scores[d4_idx] < -45_000 && scores[d4_idx] > BAD_CAPTURE_BASE + 15_000);
     }
 }
