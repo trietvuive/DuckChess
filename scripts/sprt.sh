@@ -166,7 +166,7 @@ else
     echo "" >&2
 fi
 
-EACH_ARGS=("tc=$TC" "proto=uci" "option.Hash=$HASH" "option.Threads=$THREADS")
+EACH_ARGS=("tc=$TC" "proto=uci" "option.Hash=$HASH" "option.Threads=$THREADS" "option.OwnBook=false")
 if [[ -n "$MOVE_OVERHEAD" ]]; then
     EACH_ARGS+=("option.Move Overhead=$MOVE_OVERHEAD")
 fi
@@ -176,7 +176,7 @@ if [[ "$DRAW_ENABLED" -eq 1 ]]; then
     ADJUDICATION_ARGS+=(-draw "movenumber=$DRAW_MOVENUMBER" "movecount=$DRAW_MOVECOUNT" "score=$DRAW_SCORE")
 fi
 if [[ "$RESIGN_ENABLED" -eq 1 ]]; then
-    ADJUDICATION_ARGS+=(-resign "movecount=$RESIGN_MOVECOUNT" "score=$RESIGN_SCORE")
+    ADJUDICATION_ARGS+=(-resign "movecount=$RESIGN_MOVECOUNT" "score=$RESIGN_SCORE" "twosided=true")
 fi
 
 echo "SPRT test: Test vs Base"
@@ -187,7 +187,7 @@ if [[ -n "$MOVE_OVERHEAD" ]]; then
     echo "  Overhead: ${MOVE_OVERHEAD}ms"
 fi
 echo "  SPRT:     elo0=$ELO0 elo1=$ELO1 alpha=$ALPHA beta=$BETA"
-echo "  Adjudic.: draw=$( [[ "$DRAW_ENABLED" -eq 1 ]] && echo "movenumber=$DRAW_MOVENUMBER,movecount=$DRAW_MOVECOUNT,score=$DRAW_SCORE" || echo "off" ) resign=$( [[ "$RESIGN_ENABLED" -eq 1 ]] && echo "movecount=$RESIGN_MOVECOUNT,score=$RESIGN_SCORE" || echo "off" )"
+echo "  Adjudic.: draw=$( [[ "$DRAW_ENABLED" -eq 1 ]] && echo "movenumber=$DRAW_MOVENUMBER,movecount=$DRAW_MOVECOUNT,score=$DRAW_SCORE" || echo "off" ) resign=$( [[ "$RESIGN_ENABLED" -eq 1 ]] && echo "movecount=$RESIGN_MOVECOUNT,score=$RESIGN_SCORE,twosided=true" || echo "off" )"
 echo "  Book:     ${BOOK:-none}"
 echo ""
 echo "Running SPRT... (use --debug to enable logging if issues occur)"
