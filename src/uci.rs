@@ -263,6 +263,9 @@ impl Uci {
             UciCommand::Display => debug::cmd_display(&self.board, writer)?,
             UciCommand::Eval => debug::cmd_eval(&self.searcher, &self.board, writer)?,
             UciCommand::Perft(depth) => debug::cmd_perft(&self.board, depth, writer)?,
+            UciCommand::Bench(depth) => {
+                debug::cmd_bench(depth.unwrap_or(debug::DEFAULT_BENCH_DEPTH), writer)?;
+            }
         }
 
         Ok(false)
@@ -276,6 +279,7 @@ impl Uci {
             writer,
             "option name Hash type spin default {DEFAULT_HASH_MB} min {MIN_HASH_MB} max {MAX_HASH_MB}"
         )?;
+        writeln!(writer, "option name Clear Hash type button")?;
         writeln!(
             writer,
             "option name Threads type spin default 1 min 1 max {MAX_THREADS}"

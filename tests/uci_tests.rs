@@ -9,9 +9,11 @@ use duck_chess::engine::search::{
     DEFAULT_HASH_MB, DEFAULT_MOVE_OVERHEAD_MS, MAX_HASH_MB, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV,
     MAX_RANDOMNESS, MAX_THREADS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS,
 };
+use duck_chess::uci::debug::BENCH_FENS;
 use duck_chess::uci::parser::{GoParams, UciCommand, parse_command};
 use duck_chess::{EvalKind, Uci, position_hash};
-use shakmaty::{Chess, Color, Position};
+use shakmaty::fen::Fen;
+use shakmaty::{CastlingMode, Chess, Color, Position};
 
 fn run_script(uci: &mut Uci, script: &str) -> String {
     let mut out = Vec::new();
@@ -120,6 +122,7 @@ fn uci_handshake_and_defaults() {
     assert!(out.contains(&format!(
         "option name Hash type spin default {DEFAULT_HASH_MB} min {MIN_HASH_MB} max {MAX_HASH_MB}"
     )));
+    assert!(out.contains("option name Clear Hash type button"));
     assert!(out.contains("option name Eval type combo default NNUE var NNUE var Material"));
     assert!(out.contains("option name OwnBook type check default true"));
     assert!(out.contains("option name BookPath type string default <empty>"));
@@ -628,5 +631,97 @@ fn parser_edge_cases() {
 
     assert_eq!(parse_command("debug on"), Some(UciCommand::Debug(true)));
     assert_eq!(parse_command("debug off"), Some(UciCommand::Debug(false)));
+    assert_eq!(parse_command("bench"), Some(UciCommand::Bench(None)));
+    assert_eq!(parse_command("bench 8"), Some(UciCommand::Bench(Some(8))));
+    assert_eq!(parse_command("bench 0"), Some(UciCommand::Bench(None)));
     assert_eq!(parse_command("   "), None);
+}
+
+#[test]
+fn setoption_case_insensitive_and_clear_hash() {
+    assert_eq!(
+        parse_command("setoption NAME Hash VALUE 8"),
+        Some(UciCommand::SetOption {
+            name: "Hash".to_string(),
+            value: Some("8".to_string()),
+        })
+    );
+    assert_eq!(
+        parse_command("setoption Name Move Overhead Value 15"),
+        Some(UciCommand::SetOption {
+            name: "Move Overhead".to_string(),
+            value: Some("15".to_string()),
+        })
+    );
+    assert_eq!(
+        parse_command("setoption NAME Clear Hash"),
+        Some(UciCommand::SetOption {
+            name: "Clear Hash".to_string(),
+            value: None,
+        })
+    );
+
+    let mut uci = Uci::with_hash_mb(1);
+    let out1 = run_script(
+        &mut uci,
+        "setoption NAME Hash VALUE 2\n\
+         setoption Name Move Overhead Value 12\n\
+         position startpos\n\
+         go depth 2\n",
+    );
+    assert_eq!(uci.hash_mb(), 2);
+    assert_eq!(uci.move_overhead_ms(), 12);
+    assert_eq!(out1.matches("bestmove ").count(), 1);
+
+    let out2 = run_script(
+        &mut uci,
+        "setoption name Clear Hash\n\
+         setoption NAME Clear Hash\n\
+         go depth 2\n",
+    );
+    assert_eq!(out2.matches("bestmove ").count(), 1);
+}
+
+#[test]
+fn bench_fens_valid_and_uci_bench_deterministic() {
+    for (idx, fen_str) in BENCH_FENS.iter().enumerate() {
+        let board = fen_str
+            .parse::<Fen>()
+            .unwrap_or_else(|e| panic!("bench FEN #{idx} failed to parse: {e}"))
+            .into_position::<Chess>(CastlingMode::Standard)
+            .unwrap_or_else(|e| panic!("bench FEN #{idx} is illegal: {e}"));
+        assert!(
+            !board.is_game_over(),
+            "bench FEN #{idx} must not be terminal: {fen_str}"
+        );
+    }
+
+    let mut uci = Uci::with_hash_mb(4);
+    let out1 = run_script(&mut uci, "bench 3\nquit\n");
+    let out2 = run_script(&mut uci, "bench 3\nquit\n");
+
+    let parse_summary = |out: &str| -> (u64, u64) {
+        let last = out.lines().last().expect("bench summary line");
+        let tokens: Vec<&str> = last.split_whitespace().collect();
+        assert_eq!(
+            tokens.len(),
+            4,
+            "expected '<nodes> nodes <nps> nps', got: {last}"
+        );
+        assert_eq!(tokens[1], "nodes");
+        assert_eq!(tokens[3], "nps");
+        let nodes = tokens[0].parse::<u64>().expect("numeric nodes");
+        let nps = tokens[2].parse::<u64>().expect("numeric nps");
+        (nodes, nps)
+    };
+
+    let (nodes1, _nps1) = parse_summary(&out1);
+    let (nodes2, _nps2) = parse_summary(&out2);
+    assert!(nodes1 > 0, "bench must search at least 1 node");
+    assert_eq!(
+        nodes1, nodes2,
+        "bench node count must be deterministic across runs"
+    );
+    // bench must not mutate the active UCI session's Hash configuration.
+    assert_eq!(uci.hash_mb(), 4);
 }

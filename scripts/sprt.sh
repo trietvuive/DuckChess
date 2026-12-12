@@ -15,9 +15,19 @@ ELO1="10"
 ALPHA="0.05"
 BETA="0.05"
 CONCURRENCY="4"
+HASH="16"
+THREADS="1"
+MOVE_OVERHEAD=""
 BOOK=""
 ROUNDS="100000"
 ALLOW_INCONCLUSIVE=0
+DRAW_ENABLED=1
+DRAW_MOVENUMBER="40"
+DRAW_MOVECOUNT="8"
+DRAW_SCORE="10"
+RESIGN_ENABLED=1
+RESIGN_MOVECOUNT="3"
+RESIGN_SCORE="400"
 DEBUG_ARGS=()
 DEFAULT_BOOK="$REPO_ROOT/opening_books/8moves_v3.pgn"
 
@@ -48,8 +58,19 @@ Options:
   --alpha A             Type I error (default: 0.05)
   --beta B              Type II error (default: 0.05)
   --concurrency N       Games in parallel (default: 4)
+  --hash MB             UCI Hash size in MB per engine (default: 16)
+  --threads N           UCI Threads per engine (default: 1)
+  --move-overhead MS    UCI Move Overhead in ms per engine (default: engine default)
   --book PATH           Opening book (PGN or EPD). Default: opening_books/8moves_v3.pgn if present
   --rounds N            Max rounds (default: 100000; SPRT usually stops earlier)
+  --draw-movenumber N   Draw adjudication min move number (default: 40)
+  --draw-movecount N    Draw adjudication consecutive moves (default: 8)
+  --draw-score CP       Draw adjudication max abs score in cp (default: 10)
+  --no-draw             Disable draw adjudication
+  --resign-movecount N  Resign adjudication consecutive moves (default: 3)
+  --resign-score CP     Resign adjudication min abs score in cp (default: 400)
+  --no-resign           Disable resign adjudication
+  --no-adjudicate       Disable both draw and resign adjudication
   --allow-inconclusive  Exit 0 if rounds finish without reaching either SPRT bound
   --debug               Enable fastchess logging to fastchess.log
   --help                Show this help
@@ -74,8 +95,19 @@ while [[ $# -gt 0 ]]; do
         --alpha)              require_arg "$@"; ALPHA="$2"; shift 2 ;;
         --beta)               require_arg "$@"; BETA="$2"; shift 2 ;;
         --concurrency)        require_arg "$@"; CONCURRENCY="$2"; shift 2 ;;
+        --hash)               require_arg "$@"; HASH="$2"; shift 2 ;;
+        --threads)            require_arg "$@"; THREADS="$2"; shift 2 ;;
+        --move-overhead)      require_arg "$@"; MOVE_OVERHEAD="$2"; shift 2 ;;
         --book)               require_arg "$@"; BOOK="$2"; shift 2 ;;
         --rounds)             require_arg "$@"; ROUNDS="$2"; shift 2 ;;
+        --draw-movenumber)    require_arg "$@"; DRAW_MOVENUMBER="$2"; shift 2 ;;
+        --draw-movecount)     require_arg "$@"; DRAW_MOVECOUNT="$2"; shift 2 ;;
+        --draw-score)         require_arg "$@"; DRAW_SCORE="$2"; shift 2 ;;
+        --no-draw)            DRAW_ENABLED=0; shift ;;
+        --resign-movecount)   require_arg "$@"; RESIGN_MOVECOUNT="$2"; shift 2 ;;
+        --resign-score)       require_arg "$@"; RESIGN_SCORE="$2"; shift 2 ;;
+        --no-resign)          RESIGN_ENABLED=0; shift ;;
+        --no-adjudicate)      DRAW_ENABLED=0; RESIGN_ENABLED=0; shift ;;
         --allow-inconclusive) ALLOW_INCONCLUSIVE=1; shift ;;
         --debug)              DEBUG_ARGS=(-log "file=fastchess.log" "level=info"); shift ;;
         --help|-h)            usage; exit 0 ;;
@@ -124,13 +156,38 @@ if [[ -n "$BOOK" ]]; then
     else
         OPENINGS_ARGS=(-openings "file=$BOOK" "format=epd" "order=random")
     fi
+else
+    echo "========================================================================" >&2
+    echo "WARNING: No opening book provided or found at $DEFAULT_BOOK" >&2
+    echo "Running SPRT without an opening book repeats identical openings and" >&2
+    echo "produces unreliable Elo results. Pass --book PATH or download a book" >&2
+    echo "(see opening_books/README.md)." >&2
+    echo "========================================================================" >&2
+    echo "" >&2
+fi
+
+EACH_ARGS=("tc=$TC" "proto=uci" "option.Hash=$HASH" "option.Threads=$THREADS")
+if [[ -n "$MOVE_OVERHEAD" ]]; then
+    EACH_ARGS+=("option.Move Overhead=$MOVE_OVERHEAD")
+fi
+
+ADJUDICATION_ARGS=()
+if [[ "$DRAW_ENABLED" -eq 1 ]]; then
+    ADJUDICATION_ARGS+=(-draw "movenumber=$DRAW_MOVENUMBER" "movecount=$DRAW_MOVECOUNT" "score=$DRAW_SCORE")
+fi
+if [[ "$RESIGN_ENABLED" -eq 1 ]]; then
+    ADJUDICATION_ARGS+=(-resign "movecount=$RESIGN_MOVECOUNT" "score=$RESIGN_SCORE")
 fi
 
 echo "SPRT test: Test vs Base"
 echo "  Test:     $TEST"
 echo "  Baseline: $BASELINE"
-echo "  TC:       $TC  Concurrency: $CONCURRENCY"
+echo "  TC:       $TC  Concurrency: $CONCURRENCY  Hash: ${HASH}MB  Threads: $THREADS"
+if [[ -n "$MOVE_OVERHEAD" ]]; then
+    echo "  Overhead: ${MOVE_OVERHEAD}ms"
+fi
 echo "  SPRT:     elo0=$ELO0 elo1=$ELO1 alpha=$ALPHA beta=$BETA"
+echo "  Adjudic.: draw=$( [[ "$DRAW_ENABLED" -eq 1 ]] && echo "movenumber=$DRAW_MOVENUMBER,movecount=$DRAW_MOVECOUNT,score=$DRAW_SCORE" || echo "off" ) resign=$( [[ "$RESIGN_ENABLED" -eq 1 ]] && echo "movecount=$RESIGN_MOVECOUNT,score=$RESIGN_SCORE" || echo "off" )"
 echo "  Book:     ${BOOK:-none}"
 echo ""
 echo "Running SPRT... (use --debug to enable logging if issues occur)"
@@ -143,14 +200,15 @@ set +e
 fastchess \
     -engine "cmd=$TEST" name=Test \
     -engine "cmd=$BASELINE" name=Base \
-    -each "tc=$TC" proto=uci \
+    -each "${EACH_ARGS[@]}" \
     -sprt "elo0=$ELO0" "elo1=$ELO1" "alpha=$ALPHA" "beta=$BETA" \
     -rounds "$ROUNDS" \
     -repeat \
     -autosaveinterval 0 \
     -concurrency "$CONCURRENCY" \
-    "${OPENINGS_ARGS[@]}" \
-    "${DEBUG_ARGS[@]}" 2>&1 | tee "$OUTPUT_FILE"
+    ${ADJUDICATION_ARGS[@]+"${ADJUDICATION_ARGS[@]}"} \
+    ${OPENINGS_ARGS[@]+"${OPENINGS_ARGS[@]}"} \
+    ${DEBUG_ARGS[@]+"${DEBUG_ARGS[@]}"} 2>&1 | tee "$OUTPUT_FILE"
 FASTCHESS_EXIT=${PIPESTATUS[0]}
 set -e
 

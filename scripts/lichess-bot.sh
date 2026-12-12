@@ -17,7 +17,7 @@ if [[ ! -f "$LICHESS_BOT_DIR/config.yml" ]]; then
 fi
 
 echo "Building engine (release)..."
-cargo build --release --bin duck_chess --manifest-path "$REPO_ROOT/Cargo.toml"
+RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build --release --bin duck_chess --manifest-path "$REPO_ROOT/Cargo.toml"
 
 if [[ ! -d "$LICHESS_BOT_DIR/venv" ]]; then
     echo "Setting up Python virtual environment..."

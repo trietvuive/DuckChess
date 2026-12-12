@@ -44,6 +44,7 @@ pub enum UciCommand {
     Display,
     Eval,
     Perft(u32),
+    Bench(Option<u32>),
 }
 
 /// Parses a single line of UCI input. Returns `None` for blank or unrecognized commands.
@@ -80,6 +81,14 @@ pub fn parse_command(line: &str) -> Option<UciCommand> {
                 .unwrap_or(1);
             Some(UciCommand::Perft(depth))
         }
+        "bench" => {
+            let depth = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&d| d > 0);
+            Some(UciCommand::Bench(depth))
+        }
         _ => None,
     }
 }
@@ -94,11 +103,11 @@ fn split_first_word(s: &str) -> (&str, &str) {
 /// Parses `setoption name <id> [value <x>]` while preserving spaces and `"name"`/`"value"` inside `<x>`.
 fn parse_setoption(rest: &str) -> Option<UciCommand> {
     let (kw, after_name) = split_first_word(rest);
-    if kw != "name" {
+    if !kw.eq_ignore_ascii_case("name") {
         return None;
     }
 
-    // Locate the first whitespace-delimited "value" keyword after "name".
+    // Locate the first whitespace-delimited "value" keyword after "name" (case-insensitive).
     let mut value_split: Option<(usize, usize)> = None;
     let mut pos = 0usize;
     let bytes = after_name.as_bytes();
@@ -110,7 +119,7 @@ fn parse_setoption(rest: &str) -> Option<UciCommand> {
         while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
-        if start < pos && &after_name[start..pos] == "value" {
+        if start < pos && after_name[start..pos].eq_ignore_ascii_case("value") {
             value_split = Some((start, pos));
             break;
         }

@@ -1,3 +1,9 @@
 # Run with: cargo lint (same as CI: clippy with warnings as errors)
 [alias]
 lint = "clippy --all-targets -- -D warnings"
+
+# Enable x86-64-v3 (AVX2, BMI1/2, POPCNT, FMA) on x86_64 targets by default.
+# Note: RUSTFLAGS overrides these settings (e.g. RUSTFLAGS="-C target-cpu=native"
+# for maximum local speed, or RUSTFLAGS="" for baseline x86-64 portability).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

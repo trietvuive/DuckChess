@@ -117,6 +117,7 @@ jobs:
       - name: Build baseline engine
         env:
           BASE_SHA: ${{ steps.shas.outputs.base }}
+          RUSTFLAGS: -C target-cpu=x86-64-v3
         run: |
           set -euo pipefail
           git checkout "$BASE_SHA"
@@ -126,6 +127,7 @@ jobs:
       - name: Build test engine
         env:
           HEAD_SHA: ${{ steps.shas.outputs.head }}
+          RUSTFLAGS: -C target-cpu=x86-64-v3
         run: |
           set -euo pipefail
           git checkout "$HEAD_SHA"
@@ -148,7 +150,7 @@ jobs:
             CONCURRENCY="2"
             ELO0="-10"
             ELO1="0"
-            EXTRA_ARGS+=(--allow-inconclusive)
+            EXTRA_ARGS+=(--allow-inconclusive --move-overhead 5)
           else
             ROUNDS="$INPUT_ROUNDS"
             TC="$INPUT_TC"
