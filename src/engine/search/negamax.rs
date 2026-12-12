@@ -10,11 +10,13 @@ use shakmaty::{Bitboard, Chess, Color, Move, Position, Rank, Role, Square, attac
 
 use crate::engine::eval::nnue::AccumulatorStack;
 use crate::engine::eval::{
-    EvalKind, Evaluator, apply_rule50_dampening, is_insufficient_material, piece_value,
+    EvalKind, Evaluator, adjust_endgame, apply_rule50_dampening, is_insufficient_material,
+    piece_value,
 };
 use crate::engine::position_hash;
 use crate::engine::tt::{PackedMove, TTEntry, TTFlag, TranspositionTable};
 
+use super::corrhist::{CorrHashStack, CorrKeys, CorrectionHistory};
 use super::ordering::{
     CaptureHistory, CounterMoveTable, HistoryTable, KillerMoves, MAX_MOVES, captured_role,
     pick_next_move, promotion_role, score_moves, score_tactical_move,
@@ -72,6 +74,8 @@ pub(super) struct SearchWorker {
     pub(super) countermoves: CounterMoveTable,
     pub(super) history: HistoryTable,
     pub(super) capture_history: CaptureHistory,
+    pub(super) corr_hist: Box<CorrectionHistory>,
+    pub(super) corr_hash_stack: CorrHashStack,
     pub(super) pv: PvTable,
     pub(super) eval_stack: [i32; MAX_PLY + 2],
     pub(super) move_stack: [Option<(Color, Role, Square)>; MAX_PLY + 2],
@@ -104,6 +108,7 @@ impl SearchWorker {
         root_pos: &Chess,
         history: &[u64],
         root_hash: u64,
+        corr_hist: Box<CorrectionHistory>,
         external_stop: Arc<AtomicBool>,
         internal_stop: Arc<AtomicBool>,
         helper_stop: Arc<AtomicBool>,
@@ -148,6 +153,8 @@ impl SearchWorker {
             countermoves: CounterMoveTable::new(),
             history: HistoryTable::new(),
             capture_history: CaptureHistory::new(),
+            corr_hist,
+            corr_hash_stack: CorrHashStack::new(root_pos),
             pv: PvTable::new(),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
@@ -183,12 +190,26 @@ impl SearchWorker {
     }
 
     #[inline]
+    fn apply_correction(&self, raw_eval: i32, pos: &Chess, keys: CorrKeys) -> i32 {
+        let corr = adjust_endgame(
+            pos,
+            self.corr_hist
+                .correction_with_keys(pos.turn(), keys, self.margin_scale),
+        );
+        let corrected = (raw_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1);
+        apply_rule50_dampening(corrected, pos.halfmoves())
+    }
+
+    #[inline]
     fn evaluate_current(&mut self, pos: &Chess) -> i32 {
-        apply_rule50_dampening(self.evaluate_raw(pos), pos.halfmoves())
+        let raw = self.evaluate_raw(pos);
+        let keys = self.corr_hash_stack.current_keys(pos);
+        self.apply_correction(raw, pos, keys)
     }
 
     #[inline]
     fn push_nnue_move(&mut self, prev_pos: &Chess, mv: &Move) {
+        self.corr_hash_stack.push_move(prev_pos, mv);
         if let Some(ref mut stack) = self.nnue_stack {
             stack.push_move(prev_pos, mv);
         }
@@ -196,6 +217,7 @@ impl SearchWorker {
 
     #[inline]
     fn push_nnue_null(&mut self) {
+        self.corr_hash_stack.push_null();
         if let Some(ref mut stack) = self.nnue_stack {
             stack.push_null();
         }
@@ -203,6 +225,7 @@ impl SearchWorker {
 
     #[inline]
     fn pop_nnue(&mut self) {
+        self.corr_hash_stack.pop();
         if let Some(ref mut stack) = self.nnue_stack {
             stack.pop();
         }
@@ -360,15 +383,17 @@ impl SearchWorker {
         }
 
         let in_check = pos.is_check();
-        let (root_unscaled_eval, root_static_eval) = if in_check {
-            (EVAL_NONE, EVAL_NONE)
+        let (root_unscaled_eval, root_static_eval, root_corr_keys) = if in_check {
+            (EVAL_NONE, EVAL_NONE, None)
         } else {
             let unscaled = if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
                 i32::from(cached)
             } else {
                 self.evaluate_raw(pos)
             };
-            (unscaled, apply_rule50_dampening(unscaled, pos.halfmoves()))
+            let keys = self.corr_hash_stack.current_keys(pos);
+            let static_eval = self.apply_correction(unscaled, pos, keys);
+            (unscaled, static_eval, Some(keys))
         };
         self.eval_stack[0] = root_static_eval;
 
@@ -487,6 +512,19 @@ impl SearchWorker {
             } else {
                 TTFlag::Exact
             };
+            if let Some(keys) = root_corr_keys
+                && best_score.abs() < MATE_THRESHOLD
+                && (flag == TTFlag::UpperBound || (!bm.is_capture() && !bm.is_promotion()))
+                && should_update_corr(flag, best_score, root_static_eval)
+            {
+                self.corr_hist.update_with_keys(
+                    side,
+                    keys,
+                    depth,
+                    best_score - root_static_eval,
+                    self.margin_scale,
+                );
+            }
             let store_move = if flag == TTFlag::UpperBound {
                 PackedMove::NONE
             } else {
@@ -694,18 +732,20 @@ impl SearchWorker {
             }
         }
 
-        // Static evaluation (from TT cache when available; TT stores rule-50-unscaled eval
-        // so rule-50 dampening is always applied after probing), eval stack, and `improving`.
-        let (unscaled_static_eval, eval, improving) = if in_check {
+        // Static evaluation (from TT cache when available; TT stores raw, un-corrected,
+        // rule-50-unscaled eval so correction history and rule-50 dampening are always
+        // applied post-TT), eval stack, and `improving`.
+        let (unscaled_static_eval, raw_static_eval, eval, improving, corr_keys) = if in_check {
             self.eval_stack[ply] = EVAL_NONE;
-            (EVAL_NONE, EVAL_NONE, false)
+            (EVAL_NONE, EVAL_NONE, EVAL_NONE, false, None)
         } else {
             let unscaled = if let Some(cached) = tt_entry.and_then(|e| e.static_eval) {
                 i32::from(cached)
             } else {
                 self.evaluate_raw(pos)
             };
-            let raw = apply_rule50_dampening(unscaled, pos.halfmoves());
+            let keys = self.corr_hash_stack.current_keys(pos);
+            let raw = self.apply_correction(unscaled, pos, keys);
             self.eval_stack[ply] = raw;
 
             let mut adjusted = raw;
@@ -731,7 +771,7 @@ impl SearchWorker {
                 false
             };
 
-            (unscaled, adjusted, imp)
+            (unscaled, raw, adjusted, imp, Some(keys))
         };
 
         // Guard shallow static pruning in low-piece endgames so stalemate nodes are never
@@ -767,7 +807,7 @@ impl SearchWorker {
                     hash,
                     false,
                     tt_entry,
-                    Some(unscaled_static_eval),
+                    Some((unscaled_static_eval, raw_static_eval)),
                 );
                 if self.aborted {
                     return 0;
@@ -841,6 +881,7 @@ impl SearchWorker {
 
         let mut best_score = -INFINITY;
         let mut best_move = PackedMove::NONE;
+        let mut best_move_is_quiet = true;
         let mut moves_searched = 0usize;
         let mut quiet_searched = 0usize;
 
@@ -874,6 +915,7 @@ impl SearchWorker {
             }
             best_score = score;
             best_move = packed;
+            best_move_is_quiet = is_quiet;
 
             if score > alpha {
                 alpha = score;
@@ -895,6 +937,19 @@ impl SearchWorker {
                     }
                 }
                 if allow_tt_score {
+                    if let Some(keys) = corr_keys
+                        && is_quiet
+                        && best_score.abs() < MATE_THRESHOLD
+                        && best_score > raw_static_eval
+                    {
+                        self.corr_hist.update_with_keys(
+                            side,
+                            keys,
+                            depth,
+                            best_score - raw_static_eval,
+                            self.margin_scale,
+                        );
+                    }
                     self.tt.store(
                         hash,
                         best_move,
@@ -1083,6 +1138,7 @@ impl SearchWorker {
             if score > best_score {
                 best_score = score;
                 best_move = packed;
+                best_move_is_quiet = is_quiet;
             }
 
             if score > alpha {
@@ -1149,6 +1205,19 @@ impl SearchWorker {
         }
 
         if allow_tt_score {
+            if let Some(keys) = corr_keys
+                && best_score.abs() < MATE_THRESHOLD
+                && (flag == TTFlag::UpperBound || best_move.is_none() || best_move_is_quiet)
+                && should_update_corr(flag, best_score, raw_static_eval)
+            {
+                self.corr_hist.update_with_keys(
+                    side,
+                    keys,
+                    depth,
+                    best_score - raw_static_eval,
+                    self.margin_scale,
+                );
+            }
             let store_move = if flag == TTFlag::UpperBound {
                 PackedMove::NONE
             } else {
@@ -1212,7 +1281,7 @@ impl SearchWorker {
         hash: u64,
         in_check: bool,
         tt_entry: Option<TTEntry>,
-        known_unscaled_eval: Option<i32>,
+        known_eval: Option<(i32, i32)>,
     ) -> i32 {
         let tt_move = tt_entry.map_or(PackedMove::NONE, |e| e.best_move);
         let allow_tt_score = pos.halfmoves() < 80;
@@ -1244,10 +1313,17 @@ impl SearchWorker {
                 return DRAW_SCORE;
             }
 
-            unscaled_stand_pat = known_unscaled_eval
-                .or_else(|| tt_entry.and_then(|e| e.static_eval).map(i32::from))
-                .unwrap_or_else(|| self.evaluate_raw(pos));
-            stand_pat = apply_rule50_dampening(unscaled_stand_pat, pos.halfmoves());
+            if let Some((unscaled, corrected)) = known_eval {
+                unscaled_stand_pat = unscaled;
+                stand_pat = corrected;
+            } else {
+                unscaled_stand_pat = tt_entry
+                    .and_then(|e| e.static_eval)
+                    .map(i32::from)
+                    .unwrap_or_else(|| self.evaluate_raw(pos));
+                let keys = self.corr_hash_stack.current_keys(pos);
+                stand_pat = self.apply_correction(unscaled_stand_pat, pos, keys);
+            }
 
             let low_piece_stalemate_risk = (2..=3).contains(&own) && board.occupied().count() <= 6;
             if stand_pat >= beta {
@@ -1402,6 +1478,15 @@ fn is_lone_king_stalemate(pos: &Chess) -> bool {
 }
 
 #[inline]
+const fn should_update_corr(flag: TTFlag, best_score: i32, static_eval: i32) -> bool {
+    match flag {
+        TTFlag::Exact => true,
+        TTFlag::LowerBound => best_score > static_eval,
+        TTFlag::UpperBound => best_score < static_eval,
+    }
+}
+
+#[inline]
 fn eval_to_tt(eval: i32) -> Option<i16> {
     if eval == EVAL_NONE {
         None
@@ -1463,6 +1548,7 @@ mod tests {
             &root,
             &[],
             root_hash,
+            Box::default(),
             Arc::clone(&stop),
             Arc::clone(&stop),
             Arc::clone(&stop),

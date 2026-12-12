@@ -11,6 +11,7 @@ use crate::engine::eval::{EvalKind, Evaluator};
 use crate::engine::position_hash;
 use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB, TranspositionTable};
 
+use super::corrhist::CorrectionHistory;
 use super::negamax::{SearchWorker, Window};
 use super::types::{
     DEFAULT_MOVE_OVERHEAD_MS, DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_DEPTH,
@@ -35,6 +36,7 @@ pub struct TimeBudget {
 pub struct Searcher {
     tt: Arc<TranspositionTable>,
     evaluator: Evaluator,
+    corr_hist: Option<Box<CorrectionHistory>>,
     num_threads: usize,
     multi_pv: usize,
     randomness: u32,
@@ -52,6 +54,7 @@ impl Searcher {
         Self {
             tt: Arc::new(TranspositionTable::new(size_mb)),
             evaluator: Evaluator::new(),
+            corr_hist: Some(Box::new(CorrectionHistory::new())),
             num_threads: 1,
             multi_pv: 1,
             randomness: 0,
@@ -61,6 +64,9 @@ impl Searcher {
 
     pub fn clear(&mut self) {
         self.tt.clear();
+        if let Some(ref mut corr_hist) = self.corr_hist {
+            corr_hist.clear();
+        }
     }
 
     pub fn set_hash_mb(&mut self, size_mb: usize) {
@@ -117,7 +123,12 @@ impl Searcher {
     }
 
     pub fn set_eval_kind(&mut self, kind: EvalKind) {
-        self.evaluator.set_backend(kind);
+        if kind != self.evaluator.backend() {
+            self.evaluator.set_backend(kind);
+            if let Some(ref mut corr_hist) = self.corr_hist {
+                corr_hist.clear();
+            }
+        }
     }
 
     #[must_use]
@@ -338,12 +349,18 @@ impl Searcher {
         let helper_stop = Arc::new(AtomicBool::new(false));
         let global_nodes = Arc::new(AtomicU64::new(0));
 
+        let corr_hist = self
+            .corr_hist
+            .take()
+            .unwrap_or_else(|| Box::new(CorrectionHistory::new()));
+
         let mut main_worker = Box::new(SearchWorker::new(
             Arc::clone(&self.tt),
             self.evaluator,
             pos,
             history,
             root_hash,
+            corr_hist,
             Arc::clone(&stop),
             Arc::clone(&internal_stop),
             Arc::clone(&helper_stop),
@@ -362,7 +379,7 @@ impl Searcher {
         } else {
             self.num_threads.saturating_sub(1)
         };
-        if num_helpers == 0 {
+        let result = if num_helpers == 0 {
             self.run_main_iterative(
                 &mut main_worker,
                 pos,
@@ -379,12 +396,14 @@ impl Searcher {
 
             std::thread::scope(|scope| {
                 for helper_idx in 0..num_helpers {
+                    let helper_corr_hist = main_worker.corr_hist.clone();
                     let mut helper = Box::new(SearchWorker::new(
                         Arc::clone(&tt),
                         evaluator,
                         pos,
                         history,
                         root_hash,
+                        helper_corr_hist,
                         Arc::clone(&stop),
                         Arc::clone(&internal_stop),
                         Arc::clone(&helper_stop),
@@ -424,7 +443,9 @@ impl Searcher {
                 internal_stop.store(true, Ordering::Relaxed);
                 res
             })
-        }
+        };
+        self.corr_hist = Some(main_worker.corr_hist);
+        result
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,5 +1,6 @@
 //! Search: iterative deepening, negamax (alpha-beta), PVS, LMR, NMP, SEE, quiescence, and Lazy SMP.
 
+mod corrhist;
 mod negamax;
 mod ordering;
 mod pv;
