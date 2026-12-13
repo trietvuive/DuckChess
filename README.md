@@ -10,8 +10,6 @@ Play it on Lichess at https://lichess.org/@/DuckChessEngine. Note that it's supe
 
 ## Build & Development
 
-Requires Rust `stable` (edition 2024; see `rust-toolchain.toml`).
-
 ```bash
 # Build release binary (target/release/duck_chess)
 cargo build --release
