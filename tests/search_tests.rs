@@ -8,7 +8,8 @@ use duck_chess::engine::eval::EvalKind;
 use duck_chess::engine::position_hash;
 use duck_chess::engine::search::{
     DEFAULT_MOVE_OVERHEAD_MS, MATE_SCORE, MAX_MOVE_OVERHEAD_MS, MIN_HASH_MB, MIN_MOVE_OVERHEAD_MS,
-    PonderControl, Score, SearchInfo, SearchLimits, Searcher, see_ge,
+    PonderControl, Score, SearchInfo, SearchLimits, Searcher, ThreadVoteCandidate, see_ge,
+    select_best_thread,
 };
 use duck_chess::engine::tt::{PackedMove, TTFlag, TranspositionTable};
 use shakmaty::{CastlingMode, Chess, Color, Position, fen::Fen, uci::UciMove};
@@ -1274,4 +1275,293 @@ fn search_singular_extensions_keep_pv_tt_and_nnue_sound_on_deep_tactics() {
         }
         assert_eq!(s.evaluate(&sharp), eval_before);
     }
+}
+
+#[test]
+fn search_persistent_history_consecutive_moves_and_clear_determinism() {
+    let pos = from_fen("r1bq1rk1/ppp2ppp/2n2n2/2bpp3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7");
+
+    // Fresh baseline search at depth 6.
+    let mut fresh = Searcher::with_hash_mb(4);
+    let baseline = fresh.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(6),
+            ..Default::default()
+        },
+    );
+    let base_mv = baseline.best_move.clone().expect("baseline best move");
+    assert_legal(&pos, &base_mv);
+
+    // Run several consecutive moves on a persistent searcher without clearing
+    // (warming and aging History, CaptureHistory, ContHistory, CounterMove, CorrHist, and TT).
+    let mut cur = pos.clone();
+    let mut history = vec![position_hash(&cur)];
+    let mut persistent = Searcher::with_hash_mb(4);
+    for _ in 0..4 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let res = persistent.search(
+            &cur,
+            &history,
+            &SearchLimits {
+                depth: Some(5),
+                ..Default::default()
+            },
+            stop,
+            |_| {},
+        );
+        let mv = res.best_move.expect("consecutive move");
+        assert_legal(&cur, &mv);
+        cur = cur.play(&mv).unwrap();
+        history.push(position_hash(&cur));
+    }
+
+    // After clear(), every persistent table must be completely zeroed, reproducing the
+    // exact deterministic node count, score, best move, and PV of a fresh Searcher.
+    persistent.clear();
+    let after_clear = persistent.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(6),
+            ..Default::default()
+        },
+    );
+    assert_eq!(after_clear.nodes, baseline.nodes);
+    assert_eq!(after_clear.score, baseline.score);
+    assert_eq!(after_clear.best_move, baseline.best_move);
+    assert_eq!(after_clear.pv, baseline.pv);
+
+    // Switching EvalKind back and forth + clear() must also stay 100% deterministic.
+    persistent.set_eval_kind(EvalKind::Material);
+    let mat_res = persistent.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(4),
+            ..Default::default()
+        },
+    );
+    assert_legal(&pos, &mat_res.best_move.expect("material move"));
+    persistent.set_eval_kind(EvalKind::Nnue);
+    persistent.clear();
+    let after_switch = persistent.search_simple(
+        &pos,
+        &SearchLimits {
+            depth: Some(6),
+            ..Default::default()
+        },
+    );
+    assert_eq!(after_switch.nodes, baseline.nodes);
+    assert_eq!(after_switch.best_move, baseline.best_move);
+}
+
+#[test]
+fn search_persistent_thread_pool_rapid_lifecycle_no_deadlock() {
+    let start = Chess::default();
+    let mid = from_fen("r1bq1rk1/ppp2ppp/2n2n2/2bpp3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7");
+    let forced = from_fen("7k/4Q3/6K1/8/8/8/8/8 b - - 0 1");
+
+    let t0 = std::time::Instant::now();
+    {
+        let mut s = Searcher::with_hash_mb(2);
+        s.set_threads(4);
+
+        // 1. Multiple consecutive SMP searches reusing persistent helper pool.
+        for _ in 0..5 {
+            let res = s.search_simple(
+                &mid,
+                &SearchLimits {
+                    depth: Some(4),
+                    ..Default::default()
+                },
+            );
+            assert_legal(&mid, &res.best_move.expect("smp depth-4 move"));
+            assert!(res.nodes > 0);
+        }
+
+        // 2. Rapid external stop cycles on persistent helpers.
+        for _ in 0..4 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopper = Arc::clone(&stop);
+            let stopper_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                stopper.store(true, Ordering::Relaxed);
+            });
+            let res = s.search(
+                &start,
+                &[],
+                &SearchLimits {
+                    infinite: true,
+                    ..Default::default()
+                },
+                stop,
+                |_| {},
+            );
+            stopper_thread.join().unwrap();
+            assert_legal(&start, &res.best_move.expect("stopped smp move"));
+        }
+
+        // 3. Emergency ponder with SMP helpers enabled (must not hang and must deepen before hit).
+        let ponder = Arc::new(PonderControl::new());
+        let hit_trigger = Arc::clone(&ponder);
+        let mut max_info_depth = 0u32;
+        let res_ponder = s.search_with_ponder(
+            &start,
+            &[],
+            &SearchLimits {
+                wtime: Some(Duration::from_millis(15)),
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            Some(ponder),
+            |info| {
+                max_info_depth = max_info_depth.max(info.depth);
+                if info.depth >= 3 && !hit_trigger.is_hit() {
+                    hit_trigger.hit();
+                }
+            },
+        );
+        assert_legal(&start, &res_ponder.best_move.expect("smp emergency ponder"));
+        assert!(
+            hit_trigger.is_hit(),
+            "ponderhit should have fired at depth >= 3"
+        );
+        assert!(max_info_depth >= 3);
+        assert!(res_ponder.depth >= 2);
+
+        // 4. Single legal move guard skips helpers cleanly.
+        let res_forced = s.search_simple(
+            &forced,
+            &SearchLimits {
+                btime: Some(Duration::from_secs(30)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res_forced.best_move, Some(uci_move(&forced, "h8g8")));
+        assert_eq!(res_forced.depth, 1);
+
+        // 5. Dynamic thread count changes, clear(), hash resize, and eval kind switch.
+        s.set_threads(2);
+        s.clear();
+        let res_2t = s.search_simple(
+            &mid,
+            &SearchLimits {
+                nodes: Some(2_000),
+                ..Default::default()
+            },
+        );
+        assert_legal(&mid, &res_2t.best_move.expect("2t node-capped move"));
+
+        s.set_threads(6);
+        s.set_hash_mb(1);
+        let res_6t = s.search_simple(
+            &mid,
+            &SearchLimits {
+                depth: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_legal(&mid, &res_6t.best_move.expect("6t move after hash resize"));
+
+        s.set_eval_kind(EvalKind::Material);
+        let res_mat = s.search_simple(
+            &mid,
+            &SearchLimits {
+                depth: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_legal(&mid, &res_mat.best_move.expect("6t material move"));
+
+        s.set_eval_kind(EvalKind::Nnue);
+        s.set_threads(1);
+        let res_1t = s.search_simple(
+            &start,
+            &SearchLimits {
+                depth: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_legal(&start, &res_1t.best_move.expect("1t move after shrink"));
+
+        s.set_threads(4);
+        let res_final = s.search_simple(
+            &start,
+            &SearchLimits {
+                depth: Some(3),
+                ..Default::default()
+            },
+        );
+        assert_legal(&start, &res_final.best_move.expect("final 4t move"));
+        // Drop of `s` here joins all persistent helper threads cleanly.
+    }
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "persistent pool lifecycle took unexpectedly long: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn best_thread_voting_prefers_shortest_mate_and_higher_voted_helper() {
+    let pos = Chess::default();
+    let e2e4 = uci_move(&pos, "e2e4");
+    let d2d4 = uci_move(&pos, "d2d4");
+    let g1f3 = uci_move(&pos, "g1f3");
+
+    let cand = |depth: u32, score: i32, mv: &shakmaty::Move| ThreadVoteCandidate {
+        completed_depth: depth,
+        seldepth: depth,
+        score,
+        best_move: mv.clone(),
+        pv: vec![mv.clone()],
+    };
+
+    // Empty or depth-0 candidates yield None.
+    assert_eq!(select_best_thread(&[], 2), None);
+    assert_eq!(select_best_thread(&[cand(0, 100, &e2e4)], 2), None);
+
+    // Winning mate preference: shortest mate (highest mate score) beats non-mate and longer mates.
+    let mate_candidates = [
+        cand(12, 500, &e2e4),            // main: +500 cp
+        cand(10, MATE_SCORE - 5, &d2d4), // helper 1: mate in 3
+        cand(9, MATE_SCORE - 3, &g1f3),  // helper 2: mate in 2 (shortest!)
+        cand(11, MATE_SCORE - 5, &d2d4), // helper 3: deeper mate in 3 (still slower than mate in 2)
+    ];
+    assert_eq!(select_best_thread(&mate_candidates, 2), Some(2));
+
+    // Exact mate-distance tie prefers deeper thread, and full tie keeps main (index 0).
+    let mate_tie = [
+        cand(10, MATE_SCORE - 3, &e2e4),
+        cand(10, MATE_SCORE - 3, &d2d4),
+    ];
+    assert_eq!(select_best_thread(&mate_tie, 2), Some(0));
+
+    // Deeper / higher-voted helpers beat main thread's move.
+    let vote_candidates = [
+        cand(10, 40, &e2e4), // main: vote = (0 + 28) * 10 = 280
+        cand(11, 60, &d2d4), // helper 1: vote = (20 + 28) * 11 = 528
+        cand(10, 55, &d2d4), // helper 2: vote = (15 + 28) * 10 = 430 -> total d2d4 = 958
+    ];
+    // Winning move is d2d4; among d2d4 threads, helper 1 has highest depth (11 > 10).
+    assert_eq!(select_best_thread(&vote_candidates, 2), Some(1));
+
+    // When main and a helper agree on the winning move, deeper helper wins to report deeper PV.
+    let deeper_same_move = [cand(10, 45, &e2e4), cand(12, 50, &e2e4)];
+    assert_eq!(select_best_thread(&deeper_same_move, 2), Some(1));
+
+    // Exact vote tie keeps main thread (index 0).
+    let exact_tie = [cand(10, 50, &e2e4), cand(10, 50, &d2d4)];
+    assert_eq!(select_best_thread(&exact_tie, 2), Some(0));
+
+    // Avoiding forced mate against us: non-mate helper overwhelms getting-mated main thread.
+    let avoid_mate = [
+        cand(10, -MATE_SCORE + 5, &e2e4), // getting mated in 3
+        cand(10, -250, &d2d4),            // down a minor piece, not mated
+    ];
+    assert_eq!(select_best_thread(&avoid_mate, 2), Some(1));
+
+    // Severely lagging depth-1 helpers must not override a much deeper main thread with horizon noise.
+    let lagging_helpers = [cand(4, 20, &e2e4), cand(1, 250, &d2d4), cand(1, 250, &d2d4)];
+    assert_eq!(select_best_thread(&lagging_helpers, 2), Some(0));
 }

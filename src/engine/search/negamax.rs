@@ -275,6 +275,7 @@ impl SearchWorker {
         self.allow_time_abort = false;
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         tt: Arc<TranspositionTable>,

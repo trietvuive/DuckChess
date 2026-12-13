@@ -235,6 +235,7 @@ impl CorrHashStack {
     }
 
     /// Initialize the stack with the root position's structural hashes at ply 0.
+    #[cfg(test)]
     #[must_use]
     pub(super) fn new(root_pos: &Chess) -> Self {
         let mut entries = [CorrHashes::default(); HASH_STACK_CAP];

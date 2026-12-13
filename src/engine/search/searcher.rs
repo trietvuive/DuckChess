@@ -1,8 +1,9 @@
 //! Searcher: iterative deepening driver, aspiration windows, MultiPV, soft/hard
 //! time management, fast randomness, and Lazy SMP coordination.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use shakmaty::{Chess, Color, Move, Position};
@@ -31,12 +32,483 @@ pub struct TimeBudget {
     pub emergency: bool,
 }
 
+/// Completed search summary contributed by a Lazy SMP worker for best-thread voting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadVoteCandidate {
+    pub completed_depth: u32,
+    pub seldepth: u32,
+    pub score: i32,
+    pub best_move: Move,
+    pub pv: Vec<Move>,
+}
+
+/// Varied `(period, phase)` depth-skip schedule per helper index (`thread_id - 1`).
+///
+/// Uses periods across `[2, 3, 4, 5, 6, 7]` with staggered phases so helpers explore
+/// distinct depth progressions instead of mirroring every 3 threads.
+const HELPER_SKIP_SCHEDULE: [(usize, usize); 20] = [
+    (2, 0),
+    (3, 0),
+    (4, 1),
+    (5, 1),
+    (6, 1),
+    (7, 2),
+    (3, 1),
+    (4, 2),
+    (5, 2),
+    (2, 1),
+    (6, 3),
+    (7, 3),
+    (4, 3),
+    (5, 3),
+    (6, 4),
+    (7, 4),
+    (3, 2),
+    (5, 4),
+    (6, 5),
+    (7, 1),
+];
+
+#[inline]
+const fn should_helper_skip_depth(depth: u32, thread_id: usize) -> bool {
+    if depth <= 1 || thread_id == 0 {
+        return false;
+    }
+    let idx = (thread_id - 1) % HELPER_SKIP_SCHEDULE.len();
+    let (period, phase) = HELPER_SKIP_SCHEDULE[idx];
+    (depth as usize + phase).is_multiple_of(period)
+}
+
+/// Select the winning worker index from completed Lazy SMP candidates using
+/// Stockfish-style best-thread voting.
+///
+/// - Candidates with `completed_depth == 0` are ignored.
+/// - If any candidate found a winning mate (`score >= MATE_THRESHOLD`), prefers the
+///   shortest mate (highest `score`, breaking ties by highest `completed_depth`, then
+///   lowest index so the main thread wins exact ties).
+/// - Otherwise accumulates `vote[mv] += (score - min_score + 14 * margin_scale) * completed_depth`
+///   across all completed threads, selects the move with the highest total vote (breaking
+///   ties in favor of the earliest thread's move), and returns the thread playing that move
+///   with the highest `(completed_depth, score)` (preferring the earliest thread on ties).
+#[must_use]
+pub fn select_best_thread(candidates: &[ThreadVoteCandidate], margin_scale: i32) -> Option<usize> {
+    let valid_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.completed_depth >= 1)
+        .map(|(idx, _)| idx)
+        .collect();
+    if valid_indices.is_empty() {
+        return None;
+    }
+
+    // 1. Prefer shortest winning mate if any thread proved a forced mate.
+    let mut best_mate: Option<usize> = None;
+    for &idx in &valid_indices {
+        let cand = &candidates[idx];
+        if cand.score >= MATE_THRESHOLD {
+            let replace = match best_mate {
+                None => true,
+                Some(cur_idx) => {
+                    let cur = &candidates[cur_idx];
+                    (cand.score, cand.completed_depth) > (cur.score, cur.completed_depth)
+                }
+            };
+            if replace {
+                best_mate = Some(idx);
+            }
+        }
+    }
+    if best_mate.is_some() {
+        return best_mate;
+    }
+
+    // 2. Exclude severely lagging threads (< half of max completed depth) from non-mate
+    //    voting so shallow horizon-noise scores from just-woken helpers never override deep lines.
+    let max_completed_depth = valid_indices
+        .iter()
+        .map(|&idx| candidates[idx].completed_depth)
+        .max()
+        .unwrap_or(1);
+    let voting_indices: Vec<usize> = valid_indices
+        .into_iter()
+        .filter(|&idx| candidates[idx].completed_depth.saturating_mul(2) >= max_completed_depth)
+        .collect();
+
+    // 3. Accumulate Stockfish-style weighted votes per distinct root move.
+    let min_score = voting_indices
+        .iter()
+        .map(|&idx| candidates[idx].score)
+        .min()
+        .unwrap_or(0);
+    let offset = i64::from(14 * margin_scale.max(1));
+
+    let mut move_votes: Vec<(&Move, i64)> = Vec::with_capacity(voting_indices.len());
+    for &idx in &voting_indices {
+        let cand = &candidates[idx];
+        let weight = (i64::from(cand.score) - i64::from(min_score) + offset)
+            * i64::from(cand.completed_depth);
+        if let Some(entry) = move_votes.iter_mut().find(|(mv, _)| *mv == &cand.best_move) {
+            entry.1 += weight;
+        } else {
+            move_votes.push((&cand.best_move, weight));
+        }
+    }
+
+    let mut winning_move = move_votes[0].0;
+    let mut winning_vote = move_votes[0].1;
+    for &(mv, vote) in &move_votes[1..] {
+        if vote > winning_vote {
+            winning_vote = vote;
+            winning_move = mv;
+        }
+    }
+
+    let mut best_idx: Option<usize> = None;
+    for &idx in &voting_indices {
+        let cand = &candidates[idx];
+        if &cand.best_move != winning_move {
+            continue;
+        }
+        let replace = match best_idx {
+            None => true,
+            Some(cur_idx) => {
+                let cur = &candidates[cur_idx];
+                (cand.completed_depth, cand.score) > (cur.completed_depth, cur.score)
+            }
+        };
+        if replace {
+            best_idx = Some(idx);
+        }
+    }
+    best_idx
+}
+
+struct HelperJob {
+    tt: Arc<TranspositionTable>,
+    evaluator: Evaluator,
+    pos: Chess,
+    history: Vec<u64>,
+    root_moves: Vec<Move>,
+    root_hash: u64,
+    max_depth: u32,
+    external_stop: Arc<AtomicBool>,
+    internal_stop: Arc<AtomicBool>,
+    helper_stop: Arc<AtomicBool>,
+    start_time: Instant,
+    time_limit: Option<Duration>,
+    emergency: bool,
+    ponder: Option<Arc<PonderControl>>,
+    node_limit: Option<u64>,
+    global_nodes: Arc<AtomicU64>,
+}
+
+struct PoolState {
+    search_gen: u64,
+    clear_gen: u64,
+    job: Option<Arc<HelperJob>>,
+    active_helpers: usize,
+    results: Vec<Option<ThreadVoteCandidate>>,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    wake_helpers: Condvar,
+    wake_main: Condvar,
+}
+
+impl PoolShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PoolState {
+                search_gen: 0,
+                clear_gen: 0,
+                job: None,
+                active_helpers: 0,
+                results: Vec::new(),
+                shutdown: false,
+            }),
+            wake_helpers: Condvar::new(),
+            wake_main: Condvar::new(),
+        }
+    }
+}
+
+/// Persistent background OS thread pool for Lazy SMP helper workers.
+struct HelperPool {
+    shared: Arc<PoolShared>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl HelperPool {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(PoolShared::new()),
+            handles: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Signal parked helpers to zero their local tables before their next search.
+    fn mark_clear(&self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.clear_gen = state.clear_gen.wrapping_add(1);
+    }
+
+    /// Ensure exactly `target_helpers` persistent OS threads are ready.
+    fn ensure_size(
+        &mut self,
+        target_helpers: usize,
+        tt: &Arc<TranspositionTable>,
+        evaluator: Evaluator,
+    ) {
+        if self.handles.len() == target_helpers {
+            return;
+        }
+        if target_helpers < self.handles.len() {
+            self.shutdown();
+            if target_helpers == 0 {
+                return;
+            }
+        }
+
+        let (initial_search_gen, initial_clear_gen) = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.results.resize(target_helpers, None);
+            (state.search_gen, state.clear_gen)
+        };
+
+        for helper_idx in self.handles.len()..target_helpers {
+            let shared = Arc::clone(&self.shared);
+            let helper_tt = Arc::clone(tt);
+            let handle = thread::Builder::new()
+                .name(format!("duck-smp-{}", helper_idx + 1))
+                .spawn(move || {
+                    helper_thread_loop(
+                        shared,
+                        helper_idx,
+                        initial_search_gen,
+                        initial_clear_gen,
+                        helper_tt,
+                        evaluator,
+                    );
+                })
+                .expect("failed to spawn Lazy SMP helper thread");
+            self.handles.push(handle);
+        }
+    }
+
+    /// Dispatch a search wave to all parked helpers.
+    fn start_wave(&mut self, job: Arc<HelperJob>) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        debug_assert_eq!(state.active_helpers, 0);
+        state.results.fill(None);
+        state.active_helpers = self.handles.len();
+        state.job = Some(job);
+        state.search_gen = state.search_gen.wrapping_add(1);
+        self.shared.wake_helpers.notify_all();
+    }
+
+    /// Wait for all helpers in the active wave to park and collect their best candidates.
+    fn wait_wave(&mut self) -> Vec<ThreadVoteCandidate> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while state.active_helpers > 0 {
+            state = self
+                .shared
+                .wake_main
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.job = None;
+        state.results.iter_mut().filter_map(Option::take).collect()
+    }
+
+    /// Cleanly stop and join all persistent helper threads.
+    fn shutdown(&mut self) {
+        if self.handles.is_empty() {
+            return;
+        }
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.shutdown = true;
+            self.shared.wake_helpers.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+        self.shared = Arc::new(PoolShared::new());
+    }
+}
+
+impl Drop for HelperPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct HelperCompletionGuard<'a> {
+    shared: &'a PoolShared,
+    helper_idx: usize,
+    result: Option<ThreadVoteCandidate>,
+}
+
+impl Drop for HelperCompletionGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = state.results.get_mut(self.helper_idx) {
+            *slot = self.result.take();
+        }
+        if state.active_helpers > 0 {
+            state.active_helpers -= 1;
+            if state.active_helpers == 0 {
+                self.shared.wake_main.notify_one();
+            }
+        }
+    }
+}
+
+struct WaveGuard<'a> {
+    pool: &'a mut HelperPool,
+    internal_stop: &'a AtomicBool,
+    helper_stop: &'a AtomicBool,
+    finished: bool,
+}
+
+impl WaveGuard<'_> {
+    fn finish(mut self) -> Vec<ThreadVoteCandidate> {
+        self.helper_stop.store(true, Ordering::Relaxed);
+        self.internal_stop.store(true, Ordering::Relaxed);
+        self.finished = true;
+        self.pool.wait_wave()
+    }
+}
+
+impl Drop for WaveGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.helper_stop.store(true, Ordering::Relaxed);
+            self.internal_stop.store(true, Ordering::Relaxed);
+            let _ = self.pool.wait_wave();
+        }
+    }
+}
+
+fn helper_thread_loop(
+    shared: Arc<PoolShared>,
+    helper_idx: usize,
+    initial_search_gen: u64,
+    initial_clear_gen: u64,
+    initial_tt: Arc<TranspositionTable>,
+    initial_evaluator: Evaluator,
+) {
+    let thread_id = helper_idx + 1;
+    let mut worker = SearchWorker::new_persistent(initial_tt, initial_evaluator, false);
+    let mut last_search_gen = initial_search_gen;
+    let mut last_clear_gen = initial_clear_gen;
+
+    loop {
+        let (job, clear_gen) = {
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.shutdown && state.search_gen == last_search_gen {
+                state = shared
+                    .wake_helpers
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.shutdown {
+                return;
+            }
+            last_search_gen = state.search_gen;
+            (state.job.clone(), state.clear_gen)
+        };
+
+        let mut completion = HelperCompletionGuard {
+            shared: &shared,
+            helper_idx,
+            result: None,
+        };
+
+        if last_clear_gen != clear_gen {
+            worker.clear_tables();
+            last_clear_gen = clear_gen;
+        }
+
+        let Some(job) = job else {
+            continue;
+        };
+
+        if job.external_stop.load(Ordering::Relaxed)
+            || job.internal_stop.load(Ordering::Relaxed)
+            || job.helper_stop.load(Ordering::Relaxed)
+        {
+            continue;
+        }
+
+        worker.prepare_search(SearchContext {
+            tt: Arc::clone(&job.tt),
+            evaluator: job.evaluator,
+            root_pos: &job.pos,
+            history: &job.history,
+            root_hash: job.root_hash,
+            external_stop: Arc::clone(&job.external_stop),
+            internal_stop: Arc::clone(&job.internal_stop),
+            helper_stop: Arc::clone(&job.helper_stop),
+            start_time: job.start_time,
+            time_limit: job.time_limit,
+            emergency: job.emergency,
+            ponder: job.ponder.clone(),
+            node_limit: job.node_limit,
+            global_nodes: Arc::clone(&job.global_nodes),
+        });
+
+        completion.result = run_helper_iterative(
+            &mut worker,
+            &job.pos,
+            &job.root_moves,
+            job.max_depth,
+            thread_id,
+        );
+    }
+}
+
 /// Stateful search engine holding transposition table, persistent worker state,
-/// and search configuration.
+/// persistent Lazy SMP helper pool, and search configuration.
 pub struct Searcher {
     tt: Arc<TranspositionTable>,
     evaluator: Evaluator,
     main_worker: Box<SearchWorker>,
+    pool: HelperPool,
     num_threads: usize,
     multi_pv: usize,
     randomness: u32,
@@ -58,6 +530,7 @@ impl Searcher {
             tt,
             evaluator,
             main_worker,
+            pool: HelperPool::new(),
             num_threads: 1,
             multi_pv: 1,
             randomness: 0,
@@ -68,11 +541,15 @@ impl Searcher {
     pub fn clear(&mut self) {
         self.tt.clear();
         self.main_worker.clear_tables();
+        self.pool.mark_clear();
     }
 
     pub fn set_hash_mb(&mut self, size_mb: usize) {
         let clamped = size_mb.clamp(MIN_HASH_MB, MAX_HASH_MB);
         if clamped != self.tt.size_mb() {
+            // Stop parked helpers before resizing so they release old TT Arcs and
+            // start with cleanly zeroed local tables after the resize.
+            self.pool.shutdown();
             // Drop the previous table before allocating the new one so large hash
             // resizes do not transiently double peak RAM.
             if self.tt.size_mb() > MIN_HASH_MB && clamped > MIN_HASH_MB {
@@ -93,6 +570,10 @@ impl Searcher {
 
     pub fn set_threads(&mut self, threads: usize) {
         self.num_threads = threads.clamp(1, MAX_THREADS);
+        let target_helpers = self.num_threads.saturating_sub(1);
+        if self.pool.len() > target_helpers {
+            self.pool.shutdown();
+        }
     }
 
     #[must_use]
@@ -134,6 +615,7 @@ impl Searcher {
             if kind == EvalKind::Material {
                 self.main_worker.nnue_stack = None;
             }
+            self.pool.mark_clear();
         }
     }
 
@@ -355,23 +837,6 @@ impl Searcher {
         let helper_stop = Arc::new(AtomicBool::new(false));
         let global_nodes = Arc::new(AtomicU64::new(0));
 
-        self.main_worker.prepare_search(SearchContext {
-            tt: Arc::clone(&self.tt),
-            evaluator: self.evaluator,
-            root_pos: pos,
-            history,
-            root_hash,
-            external_stop: Arc::clone(&stop),
-            internal_stop: Arc::clone(&internal_stop),
-            helper_stop: Arc::clone(&helper_stop),
-            start_time,
-            time_limit: hard_limit,
-            emergency,
-            ponder: ponder.clone(),
-            node_limit: limits.nodes,
-            global_nodes: Arc::clone(&global_nodes),
-        });
-
         let is_pondering = ponder.as_ref().is_some_and(|p| !p.is_hit());
         let single_forced_move = root_moves.len() == 1
             && !is_pondering
@@ -391,8 +856,24 @@ impl Searcher {
         let multi_pv = self.multi_pv;
         let randomness = self.randomness;
 
-        if num_helpers == 0 {
-            run_main_iterative(
+        let (mut best_result, helper_candidates) = if num_helpers == 0 {
+            self.main_worker.prepare_search(SearchContext {
+                tt: Arc::clone(&self.tt),
+                evaluator: self.evaluator,
+                root_pos: pos,
+                history,
+                root_hash,
+                external_stop: Arc::clone(&stop),
+                internal_stop: Arc::clone(&internal_stop),
+                helper_stop: Arc::clone(&helper_stop),
+                start_time,
+                time_limit: hard_limit,
+                emergency,
+                ponder: ponder.clone(),
+                node_limit: limits.nodes,
+                global_nodes: Arc::clone(&global_nodes),
+            });
+            let res = run_main_iterative(
                 &mut self.main_worker,
                 pos,
                 &root_moves,
@@ -402,65 +883,134 @@ impl Searcher {
                 multi_pv,
                 randomness,
                 &mut on_info,
-            )
+            );
+            (res, Vec::new())
         } else {
-            let tt = Arc::clone(&self.tt);
-            let evaluator = self.evaluator;
-            let node_limit = limits.nodes;
-            let main_worker = &mut self.main_worker;
+            self.pool.ensure_size(num_helpers, &self.tt, self.evaluator);
+            let job = Arc::new(HelperJob {
+                tt: Arc::clone(&self.tt),
+                evaluator: self.evaluator,
+                pos: pos.clone(),
+                history: history.to_vec(),
+                root_moves: root_moves.clone(),
+                root_hash,
+                max_depth,
+                external_stop: Arc::clone(&stop),
+                internal_stop: Arc::clone(&internal_stop),
+                helper_stop: Arc::clone(&helper_stop),
+                start_time,
+                time_limit: hard_limit,
+                emergency,
+                ponder: ponder.clone(),
+                node_limit: limits.nodes,
+                global_nodes: Arc::clone(&global_nodes),
+            });
+            self.pool.start_wave(job);
+            let wave = WaveGuard {
+                pool: &mut self.pool,
+                internal_stop: &internal_stop,
+                helper_stop: &helper_stop,
+                finished: false,
+            };
 
-            std::thread::scope(|scope| {
-                for helper_idx in 0..num_helpers {
-                    let helper_corr_hist = main_worker.corr_hist.clone();
-                    let mut helper = Box::new(SearchWorker::new(
-                        Arc::clone(&tt),
-                        evaluator,
-                        pos,
-                        history,
-                        root_hash,
-                        helper_corr_hist,
-                        Arc::clone(&stop),
-                        Arc::clone(&internal_stop),
-                        Arc::clone(&helper_stop),
-                        false,
-                        start_time,
-                        hard_limit,
-                        emergency,
-                        ponder.clone(),
-                        node_limit,
-                        Arc::clone(&global_nodes),
-                    ));
-                    let helper_pos = pos.clone();
-                    let helper_moves = root_moves.clone();
-                    let thread_id = helper_idx + 1;
+            self.main_worker.prepare_search(SearchContext {
+                tt: Arc::clone(&self.tt),
+                evaluator: self.evaluator,
+                root_pos: pos,
+                history,
+                root_hash,
+                external_stop: Arc::clone(&stop),
+                internal_stop: Arc::clone(&internal_stop),
+                helper_stop: Arc::clone(&helper_stop),
+                start_time,
+                time_limit: hard_limit,
+                emergency,
+                ponder: ponder.clone(),
+                node_limit: limits.nodes,
+                global_nodes: Arc::clone(&global_nodes),
+            });
+            let res = run_main_iterative(
+                &mut self.main_worker,
+                pos,
+                &root_moves,
+                max_depth,
+                limits,
+                time_budget,
+                multi_pv,
+                randomness,
+                &mut on_info,
+            );
+            let helpers = wave.finish();
+            (res, helpers)
+        };
 
-                    scope.spawn(move || {
-                        run_helper_iterative(
-                            &mut helper,
-                            &helper_pos,
-                            &helper_moves,
-                            max_depth,
-                            thread_id,
-                        );
-                    });
-                }
+        // Re-read total nodes after all helpers have flushed and parked.
+        best_result.nodes = self.main_worker.total_nodes();
 
-                let res = run_main_iterative(
-                    main_worker,
-                    pos,
-                    &root_moves,
-                    max_depth,
-                    limits,
-                    time_budget,
-                    multi_pv,
-                    randomness,
-                    &mut on_info,
-                );
-                helper_stop.store(true, Ordering::Relaxed);
-                internal_stop.store(true, Ordering::Relaxed);
-                res
-            })
+        // Stockfish-style best-thread voting when searching a single unrestricted PV without randomness.
+        if multi_pv == 1
+            && randomness == 0
+            && limits.searchmoves.is_empty()
+            && !helper_candidates.is_empty()
+        {
+            let mut candidates = Vec::with_capacity(helper_candidates.len() + 1);
+            let main_has_candidate = if best_result.depth >= 1
+                && let Some(ref bm) = best_result.best_move
+            {
+                candidates.push(ThreadVoteCandidate {
+                    completed_depth: best_result.depth,
+                    seldepth: best_result.depth,
+                    score: best_result.score,
+                    best_move: bm.clone(),
+                    pv: best_result.pv.clone(),
+                });
+                true
+            } else {
+                false
+            };
+            candidates.extend(helper_candidates);
+
+            if let Some(winner_idx) = select_best_thread(&candidates, self.main_worker.margin_scale)
+                && (!main_has_candidate || winner_idx > 0)
+            {
+                let winner = &candidates[winner_idx];
+                best_result.best_move = Some(winner.best_move.clone());
+                best_result.ponder_move = winner.pv.get(1).cloned();
+                best_result.score = winner.score;
+                best_result.depth = winner.completed_depth;
+                best_result.pv = winner.pv.clone();
+
+                let elapsed = start_time.elapsed();
+                let info = SearchInfo {
+                    depth: winner.completed_depth,
+                    seldepth: winner.seldepth.max(winner.completed_depth),
+                    multipv: 1,
+                    score: Score::from_raw(winner.score),
+                    nodes: best_result.nodes,
+                    nps: compute_nps(best_result.nodes, elapsed),
+                    hashfull: self.tt.hashfull(),
+                    time: elapsed,
+                    pv: winner.pv.clone(),
+                };
+                on_info(&info);
+            }
         }
+
+        // Recover a legal ponder move from the TT if the final PV only contains the best move.
+        if best_result.ponder_move.is_none()
+            && let Some(ref bm) = best_result.best_move
+        {
+            let mut next_pos = pos.clone();
+            next_pos.play_unchecked(bm);
+            let next_hash = position_hash(&next_pos);
+            if let Some(entry) = self.tt.probe(next_hash)
+                && let Some(pm) = entry.best_move.to_move(&next_pos)
+            {
+                best_result.ponder_move = Some(pm);
+            }
+        }
+
+        best_result
     }
 }
 
@@ -693,20 +1243,6 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
         }
     }
 
-    // Recover a legal ponder move from the TT if the final PV only contains the best move.
-    if best_result.ponder_move.is_none()
-        && let Some(ref bm) = best_result.best_move
-    {
-        let mut next_pos = pos.clone();
-        next_pos.play_unchecked(bm);
-        let next_hash = position_hash(&next_pos);
-        if let Some(entry) = worker.tt.probe(next_hash)
-            && let Some(pm) = entry.best_move.to_move(&next_pos)
-        {
-            best_result.ponder_move = Some(pm);
-        }
-    }
-
     worker.flush_nodes();
     best_result.nodes = worker.total_nodes();
     best_result
@@ -718,28 +1254,31 @@ impl Default for Searcher {
     }
 }
 
-/// Helper thread iterative deepening loop for Lazy SMP with depth diversity.
+/// Helper thread iterative deepening loop for Lazy SMP with varied depth skipping
+/// and per-thread aspiration window offsets.
 fn run_helper_iterative(
     worker: &mut SearchWorker,
     pos: &Chess,
     root_moves: &[Move],
     max_depth: u32,
     thread_id: usize,
-) {
+) -> Option<ThreadVoteCandidate> {
     worker.allow_time_abort = true;
     let mut prev_score: i32 = 0;
     let mut prev_move: Option<Move> = None;
+    let mut best_completed: Option<ThreadVoteCandidate> = None;
 
     for depth in 1..=max_depth {
         if worker.poll_limits() {
             break;
         }
-        // Stagger depths across helpers to diversify tree exploration.
-        if depth > 1 && (depth as usize + thread_id).is_multiple_of(3) {
+        // Stagger depths across helpers using varied periods so threads t and t+3 never mirror.
+        if depth > 1 && depth < max_depth && should_helper_skip_depth(depth, thread_id) {
             continue;
         }
+        worker.seldepth = 0;
 
-        let mut delta = 50;
+        let mut delta = 50 + ((thread_id % 4) as i32) * 10;
         let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
             (
                 (prev_score - delta).max(-INFINITY),
@@ -750,7 +1289,7 @@ fn run_helper_iterative(
         };
 
         let mut preferred = prev_move.clone();
-        loop {
+        let outcome = loop {
             let out = worker.search_root(
                 pos,
                 root_moves,
@@ -760,7 +1299,7 @@ fn run_helper_iterative(
                 preferred.as_ref(),
             );
             if worker.aborted {
-                break;
+                break None;
             }
             if out.score <= alpha && alpha > -INFINITY {
                 beta = (alpha + beta) / 2;
@@ -773,14 +1312,35 @@ fn run_helper_iterative(
                 beta = (beta + delta).min(INFINITY);
                 delta = (delta * 2).min(INFINITY);
             } else {
-                prev_score = out.score;
-                prev_move = out.best_move;
-                break;
+                break Some(out);
             }
-        }
+        };
+
+        let Some(out) = outcome else {
+            break;
+        };
+        let Some(mv) = out.best_move else {
+            break;
+        };
+
+        prev_score = out.score;
+        prev_move = Some(mv.clone());
+        let pv = if out.pv.is_empty() {
+            vec![mv.clone()]
+        } else {
+            out.pv
+        };
+        best_completed = Some(ThreadVoteCandidate {
+            completed_depth: depth,
+            seldepth: worker.seldepth.max(depth),
+            score: out.score,
+            best_move: mv,
+            pv,
+        });
     }
 
     worker.flush_nodes();
+    best_completed
 }
 
 fn should_stop_on_mate(score: i32, depth: u32, num_pvs: usize, limits: &SearchLimits) -> bool {
@@ -800,5 +1360,81 @@ fn compute_nps(nodes: u64, elapsed: Duration) -> u64 {
         (nodes as f64 / secs) as u64
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shakmaty::{CastlingMode, fen::Fen};
+
+    use super::*;
+
+    #[test]
+    fn helper_skip_schedule_avoids_mod3_mirroring() {
+        for t in 1..=8 {
+            let pat_t: Vec<bool> = (1..=24).map(|d| should_helper_skip_depth(d, t)).collect();
+            let pat_t3: Vec<bool> = (1..=24)
+                .map(|d| should_helper_skip_depth(d, t + 3))
+                .collect();
+            assert_ne!(
+                pat_t,
+                pat_t3,
+                "threads {t} and {} must not mirror skip schedules",
+                t + 3
+            );
+            assert!(!pat_t[0], "depth 1 must never be skipped for thread {t}");
+        }
+    }
+
+    #[test]
+    fn searcher_ages_persistent_history_on_consecutive_moves_and_zeroes_on_clear() {
+        let pos: Chess = "r1bq1rk1/ppp2ppp/2n2n2/2bpp3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+
+        let mut searcher = Searcher::with_hash_mb(2);
+        let res1 = searcher.search_simple(
+            &pos,
+            &SearchLimits {
+                depth: Some(5),
+                ..Default::default()
+            },
+        );
+        assert!(res1.best_move.is_some());
+
+        // Capture a non-zero quiet history entry learned during move 1.
+        let sample_mv = pos
+            .legal_moves()
+            .into_iter()
+            .find(|mv| !mv.is_capture() && searcher.main_worker.history.get(pos.turn(), mv) != 0);
+        let mv = sample_mv.expect("depth-5 middlegame search must populate quiet history");
+        let before_val = searcher.main_worker.history.get(pos.turn(), &mv);
+        assert_ne!(before_val, 0);
+
+        // A pre-stopped consecutive search triggers prepare_search() aging without adding new updates.
+        let stopped = Arc::new(AtomicBool::new(true));
+        let _ = searcher.search(
+            &pos,
+            &[],
+            &SearchLimits {
+                depth: Some(5),
+                ..Default::default()
+            },
+            stopped,
+            |_| {},
+        );
+        let after_age = searcher.main_worker.history.get(pos.turn(), &mv);
+        assert_eq!(
+            after_age,
+            before_val / 2,
+            "consecutive search must halve persistent history entries"
+        );
+
+        // Calling clear() must zero all persistent tables completely.
+        searcher.clear();
+        assert_eq!(searcher.main_worker.history.get(pos.turn(), &mv), 0);
+        assert!(!searcher.main_worker.tables_warm);
     }
 }

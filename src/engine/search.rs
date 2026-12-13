@@ -12,7 +12,7 @@ mod zobrist;
 
 pub use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB};
 pub use movegen::generate_captures;
-pub use searcher::{Searcher, TimeBudget};
+pub use searcher::{Searcher, ThreadVoteCandidate, TimeBudget, select_best_thread};
 pub use see::see_ge;
 pub use types::{
     DEFAULT_MOVE_OVERHEAD_MS, MATE_SCORE, MAX_DEPTH, MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_PLY,
