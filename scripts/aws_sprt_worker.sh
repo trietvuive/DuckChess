@@ -85,8 +85,8 @@ echo "  S3 output:   ${S3_PREFIX}/"
 lscpu | grep -E 'Model name|CPU\(s\):|Flags' | head -n 4 || true
 
 echo "=== Installing prerequisites ==="
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
+apt-get -o DPkg::Lock::Timeout=180 update -qq
+apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends \
     build-essential \
     ca-certificates \
     curl \

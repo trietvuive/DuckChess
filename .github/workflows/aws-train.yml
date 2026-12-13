@@ -33,9 +33,9 @@ on:
         type: boolean
         default: true
       max_hours:
-        description: Hard OS-level self-destruct timeout in hours (1-6)
+        description: Hard OS-level self-destruct timeout in hours (1-6; default 5 leaves headroom for upload/cleanup within 6h runner limit)
         type: string
-        default: "6"
+        default: "5"
       extra_args:
         description: Optional extra flags passed to train_nnue (e.g. --lr 0.001 --wdl-start 0.25 --wdl-end 0.50)
         type: string
@@ -72,7 +72,7 @@ jobs:
           REGION="${AWS_REGION:-us-east-1}"
           TRAIN_REF="${INPUT_REF:-master}"
           SUPERBATCHES="${INPUT_SUPERBATCHES:-400}"
-          MAX_HOURS="${INPUT_MAX_HOURS:-6}"
+          MAX_HOURS="${INPUT_MAX_HOURS:-5}"
           S3_DATASET_KEY="${INPUT_S3_DATASET_KEY#/}"
 
           if [[ ! "$SUPERBATCHES" =~ ^[1-9][0-9]*$ ]]; then
@@ -189,7 +189,7 @@ jobs:
             else
               ERR_MSG="$(cat "${SPOT_ERR}")"
               rm -f "${SPOT_ERR}"
-              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
+              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|VcpuLimitExceeded|SpotInstanceCountLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
                 echo "::warning::Spot GPU launch failed (${ERR_MSG}); falling back to On-Demand..."
                 INSTANCE_ID=""
               else
@@ -300,8 +300,8 @@ jobs:
           bootstrap = f"""/usr/bin/env bash -euo pipefail <<'__DUCKCHESS_TRAIN__'
           export DEBIAN_FRONTEND=noninteractive
           if ! command -v aws >/dev/null 2>&1; then
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends curl unzip ca-certificates
+            apt-get -o DPkg::Lock::Timeout=180 update -qq
+            apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends curl unzip ca-certificates
             curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
             unzip -q -o /tmp/awscliv2.zip -d /tmp
             /tmp/aws/install --update

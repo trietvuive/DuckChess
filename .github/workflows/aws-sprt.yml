@@ -244,7 +244,7 @@ jobs:
             else
               ERR_MSG="$(cat "${SPOT_ERR}")"
               rm -f "${SPOT_ERR}"
-              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
+              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|VcpuLimitExceeded|SpotInstanceCountLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
                 echo "::warning::Spot launch failed (${ERR_MSG}); falling back to On-Demand..."
                 INSTANCE_ID=""
               else
@@ -367,8 +367,8 @@ jobs:
           bootstrap = f"""/usr/bin/env bash -euo pipefail <<'__DUCKCHESS_SPRT__'
           export DEBIAN_FRONTEND=noninteractive
           if ! command -v aws >/dev/null 2>&1; then
-            apt-get update -qq
-            apt-get install -y -qq --no-install-recommends curl unzip ca-certificates
+            apt-get -o DPkg::Lock::Timeout=180 update -qq
+            apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends curl unzip ca-certificates
             curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
             unzip -q -o /tmp/awscliv2.zip -d /tmp
             /tmp/aws/install --update

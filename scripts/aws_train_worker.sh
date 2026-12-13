@@ -44,6 +44,7 @@ fi
 
 S3_DATASET_KEY="${S3_DATASET_KEY#/}"
 S3_MODEL_PREFIX="s3://${S3_BUCKET}/models/${RUN_ID}"
+S3_CHECKPOINTS_PREFIX="s3://${S3_BUCKET}/checkpoints/${RUN_ID}"
 OUTPUT_DIR="${WORK_DIR}/checkpoints"
 DATA_DIR="${WORK_DIR}/data"
 mkdir -p "$WORK_DIR" "$OUTPUT_DIR" "$DATA_DIR"
@@ -54,7 +55,7 @@ upload_artifacts() {
     if [[ "$UPLOADED" -eq 1 ]] || ! command -v aws >/dev/null 2>&1; then
         return 0
     fi
-    echo "=== Uploading training outputs to ${S3_MODEL_PREFIX}/ ==="
+    echo "=== Uploading training outputs to ${S3_MODEL_PREFIX}/ and checkpoints to ${S3_CHECKPOINTS_PREFIX}/ ==="
     for f in net.bin train.log summary.md smoke_bench.txt; do
         if [[ -f "${WORK_DIR}/${f}" ]]; then
             aws s3 cp --region "$AWS_REGION" --only-show-errors \
@@ -63,7 +64,7 @@ upload_artifacts() {
     done
     if [[ -d "$OUTPUT_DIR" ]] && [[ -n "$(ls -A "$OUTPUT_DIR" 2>/dev/null || true)" ]]; then
         aws s3 sync --region "$AWS_REGION" --only-show-errors \
-            "$OUTPUT_DIR" "${S3_MODEL_PREFIX}/checkpoints/" || true
+            "$OUTPUT_DIR" "${S3_CHECKPOINTS_PREFIX}/" || true
     fi
     UPLOADED=1
 }
@@ -74,7 +75,8 @@ echo "  Run ID:         ${RUN_ID}"
 echo "  Ref:            ${TRAIN_LABEL} (${TRAIN_REF})"
 echo "  Superbatches:   ${SUPERBATCHES}"
 echo "  S3 Dataset Key: s3://${S3_BUCKET}/${S3_DATASET_KEY}"
-echo "  S3 Output:      ${S3_MODEL_PREFIX}/"
+echo "  S3 Models:      ${S3_MODEL_PREFIX}/"
+echo "  S3 Checkpoints: ${S3_CHECKPOINTS_PREFIX}/ (60-day lifecycle TTL)"
 echo "  Extra args:     ${EXTRA_ARGS:-<none>}"
 
 echo "=== Verifying GPU and CUDA toolchain ==="
@@ -112,8 +114,8 @@ nvcc --version
 echo "Using CUDA_PATH=${CUDA_PATH:-$(dirname "$(dirname "$(command -v nvcc)")")}"
 
 echo "=== Installing OS prerequisites, AWS CLI, and Rust ==="
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
+apt-get -o DPkg::Lock::Timeout=180 update -qq
+apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends \
     build-essential \
     ca-certificates \
     curl \
@@ -193,13 +195,39 @@ HAS_THREADS=0
 HAS_OUTPUT=0
 if [[ -n "$EXTRA_ARGS" ]]; then
     read -r -a EXTRA_ARR <<< "$EXTRA_ARGS"
-    for tok in "${EXTRA_ARR[@]}"; do
+    i=0
+    while (( i < ${#EXTRA_ARR[@]} )); do
+        tok="${EXTRA_ARR[$i]}"
         case "$tok" in
-            --threads|--threads=*) HAS_THREADS=1 ;;
-            --output|--output=*)   HAS_OUTPUT=1 ;;
+            --threads|--threads=*)
+                HAS_THREADS=1
+                ;;
+            --output)
+                HAS_OUTPUT=1
+                if (( i + 1 < ${#EXTRA_ARR[@]} )); then
+                    CUSTOM_OUT="${EXTRA_ARR[$((i + 1))]}"
+                    if [[ "$CUSTOM_OUT" == /* ]]; then
+                        OUTPUT_DIR="$CUSTOM_OUT"
+                    else
+                        OUTPUT_DIR="${REPO_DIR}/${CUSTOM_OUT}"
+                    fi
+                    i=$((i + 1))
+                fi
+                ;;
+            --output=*)
+                HAS_OUTPUT=1
+                CUSTOM_OUT="${tok#--output=}"
+                if [[ "$CUSTOM_OUT" == /* ]]; then
+                    OUTPUT_DIR="$CUSTOM_OUT"
+                else
+                    OUTPUT_DIR="${REPO_DIR}/${CUSTOM_OUT}"
+                fi
+                ;;
         esac
+        i=$((i + 1))
     done
 fi
+mkdir -p "$OUTPUT_DIR"
 
 NPROC="$(nproc 2>/dev/null || echo 4)"
 TRAIN_CMD=(
@@ -243,7 +271,7 @@ cargo build --release --bin duck_chess
 SMOKE_LINE="$(grep -E '[0-9]+ nodes [0-9]+ nps' "${WORK_DIR}/smoke_bench.txt" | tail -n 1 || echo 'N/A')"
 
 echo "=== Generating training summary ==="
-export WORK_DIR TRAIN_LABEL TRAIN_SHA SUPERBATCHES GPU_NAME DATASET_SOURCE S3_MODEL_PREFIX NET_SIZE_BYTES NET_SHA256 ELAPSED_SEC SMOKE_LINE EXTRA_ARGS LATEST_CKPT
+export WORK_DIR TRAIN_LABEL TRAIN_SHA SUPERBATCHES GPU_NAME DATASET_SOURCE S3_MODEL_PREFIX S3_CHECKPOINTS_PREFIX NET_SIZE_BYTES NET_SHA256 ELAPSED_SEC SMOKE_LINE EXTRA_ARGS LATEST_CKPT
 python3 - <<'PY'
 import os
 from pathlib import Path
@@ -273,7 +301,8 @@ summary = [
     f"| `net.bin` Size | `{int(os.environ['NET_SIZE_BYTES']):,} bytes` |",
     f"| `net.bin` SHA-256 | `{os.environ['NET_SHA256']}` |",
     f"| Smoke `bench 10` | `{os.environ['SMOKE_LINE']}` |",
-    f"| S3 Output | `{os.environ['S3_MODEL_PREFIX']}/` |",
+    f"| S3 Models | `{os.environ['S3_MODEL_PREFIX']}/` |",
+    f"| S3 Checkpoints (60d TTL) | `{os.environ['S3_CHECKPOINTS_PREFIX']}/` |",
     "",
     "### Final Training Log Tail",
     "",
@@ -287,4 +316,4 @@ print((work_dir / "summary.md").read_text(encoding="utf-8"))
 PY
 
 upload_artifacts
-echo "DONE: net.bin and checkpoints uploaded to ${S3_MODEL_PREFIX}/"
+echo "DONE: net.bin/logs uploaded to ${S3_MODEL_PREFIX}/ and checkpoints to ${S3_CHECKPOINTS_PREFIX}/"
