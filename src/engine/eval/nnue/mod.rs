@@ -201,126 +201,8 @@ pub fn default_weights() -> &'static NnueWeights {
 }
 
 fn load_weights() -> NnueWeights {
-    if NET_DATA.len() == V2_PAYLOAD_BYTES || NET_DATA.len() == V2_PADDED_BYTES {
-        NnueWeights::from_bytes(NET_DATA).expect("embedded v2 net.bin should parse cleanly")
-    } else {
-        // Temporary deterministic material-approximating v2 fallback while the
-        // legacy v1 net.bin (394,816 B) awaits replacement by the GPU-trained v2 net.bin.
-        fallback_v2_weights()
-    }
-}
-
-/// Deterministic, material-approximating v2 weights with exact perspective symmetry
-/// and non-trivial king-bucket, mirror, square, and output-bucket sensitivity.
-///
-/// Uses the `SCReLU` identity `(128 + x)^2 - (128 - x)^2 = 512 * x` (for `|x| <= 127`)
-/// to represent linear material accurately while exercising all 8 king buckets,
-/// horizontal mirroring, and all 8 output buckets.
-fn fallback_v2_weights() -> NnueWeights {
-    let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; TOTAL_INPUTS].into_boxed_slice();
-    let mut ft_biases = [0i16; HIDDEN_SIZE];
-    let mut out_weights = [[0i16; 2 * HIDDEN_SIZE]; OUTPUT_BUCKETS];
-    let out_bias = [0i32; OUTPUT_BUCKETS];
-
-    // (piece_type, step_per_piece, out_weight, neuron_pairs)
-    // Each pair contributes ~0.04921 * step * out_weight cp per own piece:
-    //   Pawn ~100 cp, Knight ~321 cp, Bishop ~331 cp, Rook ~496 cp, Queen ~916 cp.
-    const MATERIAL_SPEC: [(usize, i16, i16, usize); 5] = [
-        (0, 10, 68, 3),  // Pawn
-        (1, 12, 68, 8),  // Knight
-        (2, 12, 70, 8),  // Bishop
-        (3, 12, 70, 12), // Rook
-        (4, 14, 70, 19), // Queen
-    ];
-
-    let mut next_neuron = 0usize;
-    for (pt, step, ow, pairs) in MATERIAL_SPEC {
-        for _ in 0..pairs {
-            let pos_n = next_neuron;
-            let neg_n = next_neuron + 1;
-            next_neuron += 2;
-
-            ft_biases[pos_n] = 128;
-            ft_biases[neg_n] = 128;
-
-            for bucket in 0..NUM_KING_BUCKETS {
-                let base = bucket * INPUT_SIZE + pt * 64;
-                for sq in 0..64 {
-                    ft_weights[base + sq][pos_n] = step;
-                    ft_weights[base + sq][neg_n] = -step;
-                }
-            }
-
-            for bucket_w in &mut out_weights {
-                bucket_w[pos_n] = ow;
-                bucket_w[neg_n] = -ow;
-                bucket_w[HIDDEN_SIZE + pos_n] = -ow;
-                bucket_w[HIDDEN_SIZE + neg_n] = ow;
-            }
-        }
-    }
-
-    // Add a lightweight positional PST pair (centralization & pawn advancement,
-    // ~2.4 cp/unit, antisymmetric between us/them) so quiet moves differentiate cleanly
-    // in search before the GPU-trained v2 net.bin is installed.
-    let pst_pos = next_neuron;
-    let pst_neg = next_neuron + 1;
-    ft_biases[pst_pos] = 128;
-    ft_biases[pst_neg] = 128;
-    for bucket in 0..NUM_KING_BUCKETS {
-        for pt in 0..5 {
-            let base = bucket * INPUT_SIZE + pt * 64;
-            for sq in 0..64 {
-                let rank = (sq / 8) as i16;
-                let file = (sq % 8) as i16;
-                let center_dist = (2 * file - 7).abs() + (2 * rank - 7).abs();
-                let bonus: i16 = match pt {
-                    0 => (rank - 1).clamp(0, 5) - (2 * file - 7).abs() / 4, // Pawn advancement
-                    1 | 2 => (6 - center_dist).clamp(-4, 5),                // Minor centralization
-                    3 => i16::from(rank == 6) * 3 + (3 - (2 * file - 7).abs() / 2), // Rook 7th/center
-                    _ => (4 - center_dist / 2).clamp(-3, 4), // Queen centralization
-                };
-                ft_weights[base + sq][pst_pos] = bonus;
-                ft_weights[base + sq][pst_neg] = -bonus;
-            }
-        }
-    }
-    for bucket_w in &mut out_weights {
-        bucket_w[pst_pos] = 48;
-        bucket_w[pst_neg] = -48;
-        bucket_w[HIDDEN_SIZE + pst_pos] = -48;
-        bucket_w[HIDDEN_SIZE + pst_neg] = 48;
-    }
-
-    // Small deterministic bucket/square/output-bucket perturbation on neurons 128..192
-    // (<= ~5 cp total, antisymmetric between us/them so symmetric positions score 0)
-    // so king-bucket crossings, mirror flips, and output-bucket changes are exercised.
-    for h in 128..192 {
-        ft_biases[h] = 16;
-        for (f, row) in ft_weights.iter_mut().enumerate() {
-            let mix = ((f as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ (h as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                >> 56;
-            row[h] = (mix % 5) as i16 - 2;
-        }
-        for (ob, bucket_w) in out_weights.iter_mut().enumerate() {
-            let w = if (ob + h).is_multiple_of(2) { 1 } else { -1 };
-            bucket_w[h] = w;
-            bucket_w[HIDDEN_SIZE + h] = -w;
-        }
-    }
-
-    let l1w_fits_i16 = out_weights
-        .iter()
-        .all(|bucket| simd::weights_fit_fast(bucket));
-
-    NnueWeights {
-        ft_weights,
-        ft_biases,
-        out_weights,
-        out_bias,
-        l1w_fits_i16,
-    }
+    NnueWeights::from_bytes(NET_DATA)
+        .expect("embedded v2 net.bin must be a valid (768x8 -> 512)x2 -> 8 quantized network")
 }
 
 fn read_i16_into(cursor: &mut &[u8], dst: &mut [i16]) {
@@ -733,12 +615,42 @@ impl FinnyTable {
             }
         }
 
+        let cur_pieces = board.occupied().count();
         if was_empty {
             simd::accumulate_features(
                 &mut entry.acc,
                 &weights.ft_biases,
                 &weights.ft_weights,
                 &added[..n_add],
+            );
+        } else if n_add + n_rem > cur_pieces {
+            // Cold transition (e.g. `ucinewgame` or opening -> endgame): rebuilding from
+            // `ft_biases` touches fewer feature rows than diffing against stale pieces.
+            let mut all_features = [0usize; 64];
+            let mut n_all = 0usize;
+            for color_idx in 0..2 {
+                let piece_color = if color_idx == 0 {
+                    Color::White
+                } else {
+                    Color::Black
+                };
+                let color_offset = if piece_color == perspective { 0 } else { 384 };
+                for pt in 0..6 {
+                    let mut bb = cur_boards[color_idx * 6 + pt];
+                    let base = bucket_base + color_offset + pt * 64;
+                    while bb != 0 {
+                        let sq = bb.trailing_zeros() as usize;
+                        bb &= bb - 1;
+                        all_features[n_all] = base + (sq ^ sq_flip);
+                        n_all += 1;
+                    }
+                }
+            }
+            simd::accumulate_features(
+                &mut entry.acc,
+                &weights.ft_biases,
+                &weights.ft_weights,
+                &all_features[..n_all],
             );
         } else if n_add > 0 || n_rem > 0 {
             const EMPTY: &[i16] = &[];

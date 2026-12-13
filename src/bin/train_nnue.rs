@@ -647,9 +647,14 @@ fn sf_entry_to_val_sample(entry: &TrainingDataEntry) -> ValSample {
     }
 }
 
+/// Deterministic sampling stride for `--val-data` so validation spans many
+/// distinct games across the dataset rather than only the first few thousand games.
+const VAL_SAMPLE_STRIDE: usize = 32;
+
 fn load_validation_samples(val_files: &[String], max_samples: usize) -> Vec<ValSample> {
     let mut samples = Vec::with_capacity(max_samples.min(65_536));
     let mut chunk = Vec::new();
+    let mut seen_filtered = 0usize;
 
     'files: for path in val_files {
         let Ok(file) = File::open(path) else {
@@ -662,9 +667,13 @@ fn load_validation_samples(val_files: &[String], max_samples: usize) -> Vec<ValS
             while cr.has_next(&chunk) {
                 let entry = cr.next(&chunk);
                 if is_quality_quiet_entry(&entry) {
-                    samples.push(sf_entry_to_val_sample(&entry));
-                    if samples.len() >= max_samples {
-                        break 'files;
+                    let take = seen_filtered.is_multiple_of(VAL_SAMPLE_STRIDE);
+                    seen_filtered += 1;
+                    if take {
+                        samples.push(sf_entry_to_val_sample(&entry));
+                        if samples.len() >= max_samples {
+                            break 'files;
+                        }
                     }
                 }
             }

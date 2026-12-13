@@ -2156,11 +2156,11 @@ mod avx512 {
         ft_weights: &[[i16; HIDDEN_SIZE]],
         features: &[usize],
     ) {
-        const CHUNK: usize = 256; // 8 x 32 i16 lanes in 8 ZMM registers
+        const CHUNK: usize = 512; // 16 x 32 i16 lanes in 16 ZMM registers (single pass for HIDDEN_SIZE=512)
         let mut offset = 0;
 
         while offset + CHUNK <= HIDDEN_SIZE {
-            // SAFETY: offset + 256 <= HIDDEN_SIZE; ft_weights[f] is bounds-checked.
+            // SAFETY: offset + 512 <= HIDDEN_SIZE; ft_weights[f] is bounds-checked.
             unsafe {
                 let b_ptr = biases.as_ptr().add(offset);
                 let mut r0 = _mm512_loadu_si512(b_ptr.cast());
@@ -2171,6 +2171,14 @@ mod avx512 {
                 let mut r5 = _mm512_loadu_si512(b_ptr.add(160).cast());
                 let mut r6 = _mm512_loadu_si512(b_ptr.add(192).cast());
                 let mut r7 = _mm512_loadu_si512(b_ptr.add(224).cast());
+                let mut r8 = _mm512_loadu_si512(b_ptr.add(256).cast());
+                let mut r9 = _mm512_loadu_si512(b_ptr.add(288).cast());
+                let mut r10 = _mm512_loadu_si512(b_ptr.add(320).cast());
+                let mut r11 = _mm512_loadu_si512(b_ptr.add(352).cast());
+                let mut r12 = _mm512_loadu_si512(b_ptr.add(384).cast());
+                let mut r13 = _mm512_loadu_si512(b_ptr.add(416).cast());
+                let mut r14 = _mm512_loadu_si512(b_ptr.add(448).cast());
+                let mut r15 = _mm512_loadu_si512(b_ptr.add(480).cast());
 
                 for &f in features {
                     let w_ptr = ft_weights[f].as_ptr().add(offset);
@@ -2182,6 +2190,14 @@ mod avx512 {
                     r5 = _mm512_add_epi16(r5, _mm512_loadu_si512(w_ptr.add(160).cast()));
                     r6 = _mm512_add_epi16(r6, _mm512_loadu_si512(w_ptr.add(192).cast()));
                     r7 = _mm512_add_epi16(r7, _mm512_loadu_si512(w_ptr.add(224).cast()));
+                    r8 = _mm512_add_epi16(r8, _mm512_loadu_si512(w_ptr.add(256).cast()));
+                    r9 = _mm512_add_epi16(r9, _mm512_loadu_si512(w_ptr.add(288).cast()));
+                    r10 = _mm512_add_epi16(r10, _mm512_loadu_si512(w_ptr.add(320).cast()));
+                    r11 = _mm512_add_epi16(r11, _mm512_loadu_si512(w_ptr.add(352).cast()));
+                    r12 = _mm512_add_epi16(r12, _mm512_loadu_si512(w_ptr.add(384).cast()));
+                    r13 = _mm512_add_epi16(r13, _mm512_loadu_si512(w_ptr.add(416).cast()));
+                    r14 = _mm512_add_epi16(r14, _mm512_loadu_si512(w_ptr.add(448).cast()));
+                    r15 = _mm512_add_epi16(r15, _mm512_loadu_si512(w_ptr.add(480).cast()));
                 }
 
                 let d_ptr = dst.as_mut_ptr().add(offset);
@@ -2193,6 +2209,14 @@ mod avx512 {
                 _mm512_storeu_si512(d_ptr.add(160).cast(), r5);
                 _mm512_storeu_si512(d_ptr.add(192).cast(), r6);
                 _mm512_storeu_si512(d_ptr.add(224).cast(), r7);
+                _mm512_storeu_si512(d_ptr.add(256).cast(), r8);
+                _mm512_storeu_si512(d_ptr.add(288).cast(), r9);
+                _mm512_storeu_si512(d_ptr.add(320).cast(), r10);
+                _mm512_storeu_si512(d_ptr.add(352).cast(), r11);
+                _mm512_storeu_si512(d_ptr.add(384).cast(), r12);
+                _mm512_storeu_si512(d_ptr.add(416).cast(), r13);
+                _mm512_storeu_si512(d_ptr.add(448).cast(), r14);
+                _mm512_storeu_si512(d_ptr.add(480).cast(), r15);
             }
             offset += CHUNK;
         }
@@ -2228,6 +2252,85 @@ mod avx512 {
         let acc_ptr = acc.as_mut_ptr();
         let mut offset = 0;
 
+        while offset + 512 <= len {
+            // SAFETY: caller ensures all slices have length == len and offset + 512 <= len.
+            unsafe {
+                let p = acc_ptr.add(offset);
+                let mut r0 = _mm512_loadu_si512(p.cast());
+                let mut r1 = _mm512_loadu_si512(p.add(32).cast());
+                let mut r2 = _mm512_loadu_si512(p.add(64).cast());
+                let mut r3 = _mm512_loadu_si512(p.add(96).cast());
+                let mut r4 = _mm512_loadu_si512(p.add(128).cast());
+                let mut r5 = _mm512_loadu_si512(p.add(160).cast());
+                let mut r6 = _mm512_loadu_si512(p.add(192).cast());
+                let mut r7 = _mm512_loadu_si512(p.add(224).cast());
+                let mut r8 = _mm512_loadu_si512(p.add(256).cast());
+                let mut r9 = _mm512_loadu_si512(p.add(288).cast());
+                let mut r10 = _mm512_loadu_si512(p.add(320).cast());
+                let mut r11 = _mm512_loadu_si512(p.add(352).cast());
+                let mut r12 = _mm512_loadu_si512(p.add(384).cast());
+                let mut r13 = _mm512_loadu_si512(p.add(416).cast());
+                let mut r14 = _mm512_loadu_si512(p.add(448).cast());
+                let mut r15 = _mm512_loadu_si512(p.add(480).cast());
+
+                for a in added {
+                    let ap = a.as_ptr().add(offset);
+                    r0 = _mm512_add_epi16(r0, _mm512_loadu_si512(ap.cast()));
+                    r1 = _mm512_add_epi16(r1, _mm512_loadu_si512(ap.add(32).cast()));
+                    r2 = _mm512_add_epi16(r2, _mm512_loadu_si512(ap.add(64).cast()));
+                    r3 = _mm512_add_epi16(r3, _mm512_loadu_si512(ap.add(96).cast()));
+                    r4 = _mm512_add_epi16(r4, _mm512_loadu_si512(ap.add(128).cast()));
+                    r5 = _mm512_add_epi16(r5, _mm512_loadu_si512(ap.add(160).cast()));
+                    r6 = _mm512_add_epi16(r6, _mm512_loadu_si512(ap.add(192).cast()));
+                    r7 = _mm512_add_epi16(r7, _mm512_loadu_si512(ap.add(224).cast()));
+                    r8 = _mm512_add_epi16(r8, _mm512_loadu_si512(ap.add(256).cast()));
+                    r9 = _mm512_add_epi16(r9, _mm512_loadu_si512(ap.add(288).cast()));
+                    r10 = _mm512_add_epi16(r10, _mm512_loadu_si512(ap.add(320).cast()));
+                    r11 = _mm512_add_epi16(r11, _mm512_loadu_si512(ap.add(352).cast()));
+                    r12 = _mm512_add_epi16(r12, _mm512_loadu_si512(ap.add(384).cast()));
+                    r13 = _mm512_add_epi16(r13, _mm512_loadu_si512(ap.add(416).cast()));
+                    r14 = _mm512_add_epi16(r14, _mm512_loadu_si512(ap.add(448).cast()));
+                    r15 = _mm512_add_epi16(r15, _mm512_loadu_si512(ap.add(480).cast()));
+                }
+                for r in removed {
+                    let rp = r.as_ptr().add(offset);
+                    r0 = _mm512_sub_epi16(r0, _mm512_loadu_si512(rp.cast()));
+                    r1 = _mm512_sub_epi16(r1, _mm512_loadu_si512(rp.add(32).cast()));
+                    r2 = _mm512_sub_epi16(r2, _mm512_loadu_si512(rp.add(64).cast()));
+                    r3 = _mm512_sub_epi16(r3, _mm512_loadu_si512(rp.add(96).cast()));
+                    r4 = _mm512_sub_epi16(r4, _mm512_loadu_si512(rp.add(128).cast()));
+                    r5 = _mm512_sub_epi16(r5, _mm512_loadu_si512(rp.add(160).cast()));
+                    r6 = _mm512_sub_epi16(r6, _mm512_loadu_si512(rp.add(192).cast()));
+                    r7 = _mm512_sub_epi16(r7, _mm512_loadu_si512(rp.add(224).cast()));
+                    r8 = _mm512_sub_epi16(r8, _mm512_loadu_si512(rp.add(256).cast()));
+                    r9 = _mm512_sub_epi16(r9, _mm512_loadu_si512(rp.add(288).cast()));
+                    r10 = _mm512_sub_epi16(r10, _mm512_loadu_si512(rp.add(320).cast()));
+                    r11 = _mm512_sub_epi16(r11, _mm512_loadu_si512(rp.add(352).cast()));
+                    r12 = _mm512_sub_epi16(r12, _mm512_loadu_si512(rp.add(384).cast()));
+                    r13 = _mm512_sub_epi16(r13, _mm512_loadu_si512(rp.add(416).cast()));
+                    r14 = _mm512_sub_epi16(r14, _mm512_loadu_si512(rp.add(448).cast()));
+                    r15 = _mm512_sub_epi16(r15, _mm512_loadu_si512(rp.add(480).cast()));
+                }
+
+                _mm512_storeu_si512(p.cast(), r0);
+                _mm512_storeu_si512(p.add(32).cast(), r1);
+                _mm512_storeu_si512(p.add(64).cast(), r2);
+                _mm512_storeu_si512(p.add(96).cast(), r3);
+                _mm512_storeu_si512(p.add(128).cast(), r4);
+                _mm512_storeu_si512(p.add(160).cast(), r5);
+                _mm512_storeu_si512(p.add(192).cast(), r6);
+                _mm512_storeu_si512(p.add(224).cast(), r7);
+                _mm512_storeu_si512(p.add(256).cast(), r8);
+                _mm512_storeu_si512(p.add(288).cast(), r9);
+                _mm512_storeu_si512(p.add(320).cast(), r10);
+                _mm512_storeu_si512(p.add(352).cast(), r11);
+                _mm512_storeu_si512(p.add(384).cast(), r12);
+                _mm512_storeu_si512(p.add(416).cast(), r13);
+                _mm512_storeu_si512(p.add(448).cast(), r14);
+                _mm512_storeu_si512(p.add(480).cast(), r15);
+            }
+            offset += 512;
+        }
         while offset + 256 <= len {
             // SAFETY: caller ensures all slices have length == len and offset + 256 <= len.
             unsafe {

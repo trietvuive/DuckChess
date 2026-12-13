@@ -28,7 +28,7 @@ pub const fn piece_value(role: Role) -> i32 {
 /// Evaluation backend selector (UCI `Eval` option).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvalKind {
-    /// Quantized `(768 -> 256) x 2 -> 1` SCReLU NNUE with embedded weights.
+    /// Quantized `(768 x 8 -> 512) x 2 -> 8` SCReLU NNUE with embedded weights.
     #[default]
     Nnue,
     /// Classical material, mobility, and tempo evaluation.

@@ -604,9 +604,9 @@ fn endgame_draw_scaling_and_winning_endgames() {
     let kbb_vs_knp = chess("4k3/5np1/4K3/8/3BB3/8/8/8 w - - 0 1");
     assert_eq!(ev.evaluate(&kbb_vs_knp), nnue::evaluate(&kbb_vs_knp));
 
-    // 4. Pawnless KRvKB and KRBvKR are scaled down by 1/6.
+    // 4. Pawnless KRvKB and KRBvKR are scaled down by 1/6 when the material-up side leads.
     for (name, fen) in [
-        ("KRvKB", "8/8/8/3kb3/8/3K4/3R4/8 w - - 0 1"),
+        ("KRvKB", "4k3/8/4K3/4b3/8/8/3R4/8 w - - 0 1"),
         ("KRBvKR", "3rk3/8/8/8/3B4/3K4/3R4/8 w - - 0 1"),
     ] {
         let pos = chess(fen);
