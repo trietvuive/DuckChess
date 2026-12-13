@@ -20,34 +20,34 @@ UCI_INT_OVERRIDES = (
 )
 
 HELLOS = [
-    "Hi {opponent}, I'm {me}, a chess engine written in Rust. Good luck, and type !help for commands.",
-    "Hey {opponent}, welcome to a game with {me}. Regular chess here, no duck variant, and !help lists commands.",
-    "Good luck, {opponent}. My name is {me}, a Rust bot with an NNUE eval. Try !help to see what works.",
-    "Quack, {opponent}. {me} here and ready when you are, and !help works anytime.",
-    "Hello {opponent}, hope we get a fun game. This is {me}, and !help shows the chat commands.",
-    "All set on my side, {opponent}. {me} is a small Rust engine, and !help lists what works here.",
+    "Hey {opponent}! I'm {me}, a happy little Rust chess duck. Have fun, and type !help for commands!",
+    "Waddle on in, {opponent}! I'm {me} and my flippers are all warmed up. Type !help anytime!",
+    "Hi {opponent}, welcome to my pond! I'm {me}, I play normal chess (no rubber ducky), and !help lists commands.",
+    "Quack! Good to see you, {opponent}! I'm {me}, paddling over with a Rust NNUE engine. Type !help for commands.",
+    "Hello {opponent}! I'm {me}, calm on top of the pond and frantically paddling underneath. GLHF! (!help)",
+    "Yay, a game! Hi {opponent}, I'm {me}. I promise not to drop a rubber duck on e4, and !help lists commands.",
 ]
 
 GOODBYES = [
-    "Good game, {opponent}, thanks for playing.",
-    "GG {opponent}, feel free to challenge me again sometime.",
-    "Well played, {opponent}, see you around on Lichess.",
-    "Thanks for the game, {opponent}. Quack.",
-    "Nice game, {opponent}, happy to run a rematch whenever you like.",
+    "GG {opponent}! That was a super fun match, thanks for paddling across the board with me!",
+    "Good game, {opponent}! You really kept my flippers busy on that one. Rematch anytime!",
+    "Thanks for playing, {opponent}! Always happy to share the pond for another game!",
+    "Well played, {opponent}! Quack, and see you around on Lichess!",
+    "Nice game, {opponent}! I'll be bobbing around the pond whenever you want a rematch!",
 ]
 
 HELLOS_SPEC = [
-    "Hi spectators, {me} vs {opponent}. Type !eval for the engine score or !help for commands.",
-    "Welcome to spectator chat for {me} vs {opponent}. Try !eval for search info or !help.",
-    "Hey everyone watching {me} vs {opponent}. Both !eval and !help work in this chat.",
-    "{me} vs {opponent} is underway. Use !eval to check the evaluation or !help for options.",
+    "Hey spectators! Pull up a chair by the pond for {me} vs {opponent}! Try !eval or !help.",
+    "Welcome to the pond rail! Watching {me} vs {opponent}? Type !eval for my score or !help for commands!",
+    "Hi everyone! Grab some snacks for {me} vs {opponent}! Both !eval and !help work in here.",
+    "Hello railbirds! Thanks for swinging by {me} vs {opponent}! Try !eval for search info or !help.",
 ]
 
 GOODBYES_SPEC = [
-    "Game over for {me} vs {opponent}, thanks for watching.",
-    "That finishes {me} vs {opponent}. See you in the next game.",
-    "GG everyone, thanks for hanging out in spectator chat.",
-    "All done here. Quack, and catch you next match.",
+    "Thanks for hanging out by the pond for {me} vs {opponent}! Catch you in the next game!",
+    "GG everyone! Thanks for cheering from the rail during {me} vs {opponent}!",
+    "Pieces packed up and feathers smoothed! Thanks for watching {me} vs {opponent}, everyone!",
+    "Waddling off to the next board! Thanks for watching {me} vs {opponent}, see you soon!",
 ]
 
 

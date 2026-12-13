@@ -175,6 +175,12 @@ class TestMessagePools(unittest.TestCase):
         self.assertEqual(set(cfg_pools), {"HELLOS", "GOODBYES", "HELLOS_SPEC", "GOODBYES_SPEC"})
         for pool_name, pool in cfg_pools.items():
             self.assertEqual(len(pool), len(set(pool)), f"Duplicate in configure_bot.{pool_name}")
+            for msg in pool:
+                self.assertNotIn(
+                    "!quack",
+                    msg.lower(),
+                    f"Fallback config greeting must not advertise !quack: {msg!r}",
+                )
         for msg in cfg_pools["HELLOS"]:
             self.assertIn("{opponent}", msg)
             self.assertIn("{me}", msg)
@@ -198,7 +204,37 @@ class TestMessagePools(unittest.TestCase):
                 if match:
                     docker_greetings.append(match.group(1))
         self.assertEqual(len(docker_greetings), 4)
+        for msg in docker_greetings:
+            self.assertNotIn(
+                "!quack",
+                msg.lower(),
+                f"config.docker.yml fallback greeting must not advertise !quack: {msg!r}",
+            )
 
+        # Aborted/no-start fallbacks should never claim a game was played.
+        for msg in run_bot.PLAYER_GOODBYES_FALLBACK:
+            lowered_fb = msg.lower()
+            for phrase in ("good game", "nice game", "great game", "well played", "thanks for playing"):
+                self.assertNotIn(
+                    phrase,
+                    lowered_fb,
+                    f"Aborted-game fallback should not say {phrase!r}: {msg!r}",
+                )
+            self.assertNotRegex(
+                lowered_fb,
+                r"\bgg\b",
+                f"Aborted-game fallback should not say 'gg': {msg!r}",
+            )
+
+        forbidden_slop = (
+            "rust + nnue",
+            "rust, nnue, and",
+            "battle-tested",
+            "quack quack",
+            "waddle, calculate, repeat",
+            "that's a wrap",
+            "hope you enjoyed the show",
+        )
         all_messages = [
             *all_run_bot_messages,
             *(msg for pool in cfg_pools.values() for msg in pool),
@@ -212,14 +248,19 @@ class TestMessagePools(unittest.TestCase):
                 f"Rendered message exceeds 140-char Lichess chat limit ({len(rendered)}): {rendered!r}",
             )
             self.assertNotIn("\u2014", msg, f"Avoid em-dash staging in chat: {msg!r}")
-            self.assertNotIn("Rust + NNUE", msg, f"Avoid stack slogan in chat: {msg!r}")
-            self.assertNotIn("battle-tested", msg.lower(), f"Avoid brochure residue: {msg!r}")
-            self.assertNotIn("quack quack", msg.lower(), f"Avoid repeated-word tic: {msg!r}")
+            self.assertNotIn("!!", msg, f"Avoid doubled exclamation marks in chat: {msg!r}")
+            lowered = msg.lower()
+            for phrase in forbidden_slop:
+                self.assertNotIn(
+                    phrase,
+                    lowered,
+                    f"Avoid AI slogan/cliche {phrase!r} in chat: {msg!r}",
+                )
             without_commands = re.sub(r"![a-z]+\b", "", msg)
             self.assertLessEqual(
                 without_commands.count("!"),
-                1,
-                f"Avoid stacked exclamation marks in chat: {msg!r}",
+                2,
+                f"Avoid stacked exclamation marks (>2) in chat: {msg!r}",
             )
 
 
