@@ -13,6 +13,7 @@ checkpoints/
 data/
 scripts/*
 !scripts/configure_bot.py
+!scripts/run_bot.py
 config.json
 fastchess.log
 *.binpack

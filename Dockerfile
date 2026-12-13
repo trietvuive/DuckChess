@@ -35,15 +35,16 @@ RUN useradd -m -u 10001 bot && mkdir -p /app/engines
 COPY --from=builder /build/duck_chess /app/engines/duck_chess
 COPY config.docker.yml /app/config.yml.template
 COPY scripts/configure_bot.py /app/configure_bot.py
+COPY scripts/run_bot.py /app/run_bot.py
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
-RUN sed -i 's/\r$//' /app/docker-entrypoint.sh /app/configure_bot.py && \
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh /app/configure_bot.py /app/run_bot.py && \
     chmod +x /app/docker-entrypoint.sh && \
     chown -R bot:bot /app
 
 USER bot
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["python3", "-c", "import os, sys\nme = os.getpid()\nfor d in os.listdir('/proc'):\n    if not d.isdigit() or int(d) == me:\n        continue\n    try:\n        with open(f'/proc/{d}/cmdline', 'rb') as f:\n            argv = f.read().split(bytes([0]))\n    except OSError:\n        continue\n    if any(a == b'lichess-bot.py' or a.endswith(b'/lichess-bot.py') for a in argv[1:]):\n        sys.exit(0)\nsys.exit(1)\n"]
+    CMD ["python3", "-c", "import os, sys\nme = os.getpid()\nfor d in os.listdir('/proc'):\n    if not d.isdigit() or int(d) == me:\n        continue\n    try:\n        with open(f'/proc/{d}/cmdline', 'rb') as f:\n            argv = f.read().split(bytes([0]))\n    except OSError:\n        continue\n    if any(a in (b'run_bot.py', b'lichess-bot.py') or a.endswith((b'/run_bot.py', b'/lichess-bot.py')) for a in argv[1:]):\n        sys.exit(0)\nsys.exit(1)\n"]
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]

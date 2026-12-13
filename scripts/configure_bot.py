@@ -20,37 +20,34 @@ UCI_INT_OVERRIDES = (
 )
 
 HELLOS = [
-    "Hi! I'm {me}. Can you beat a duck at chess? Quack!",
-    "Hello from {me}! Let's see what you've got, {opponent}.",
-    "{me} reporting for duty. Prepare to be outplayed... or not. Good luck!",
-    "Quack quack! {me} here. No take-backs! Well, maybe some.",
-    "Hey {opponent}! I'm {me}, a Rust-powered chess engine. Let's go!",
-    "{me} has entered the pond. Ready to play, {opponent}?",
-    "Beep boop. I'm {me}. I think in centipawns. Good luck, {opponent}!",
-    "Hi {opponent}! {me} here. May the best silicon win.",
+    "Quack! Hi {opponent}, I'm {me} — a Rust + NNUE chess duck. Good luck! Type !help for commands.",
+    "Waddle on in, {opponent}! {me} is warmed up and ready for a great game. Type !help anytime!",
+    "Hey {opponent}! {me} here, paddling in from the Rust pond. GLHF! Type !help for commands.",
+    "Hello {opponent}! I'm {me}. Calm above the water, calculating underneath. Good luck! (!help)",
+    "Quack quack, {opponent}! {me} reporting to the board. Wishing you a sharp game! (!help)",
+    "Welcome to the pond, {opponent}! {me} is ready to play. Type !help for commands.",
 ]
 
 GOODBYES = [
-    "Good game, {opponent}! Thanks for playing!",
-    "GG! That was fun. Rematch anytime!",
+    "Good game, {opponent}! Thanks for paddling across the board with {me}!",
+    "GG, {opponent}! That was fun — rematch anytime!",
     "Thanks for the game, {opponent}! Quack!",
-    "Well played! See you next time, {opponent}.",
-    "Good game! {me} needs a nap now.",
-    "GG WP! Hope you had fun, {opponent}!",
+    "Well played, {opponent}! See you back at the pond next time.",
+    "GG WP, {opponent}! Thanks for playing with {me}!",
 ]
 
 HELLOS_SPEC = [
-    "Hi spectators! I'm {me}, a UCI engine written in Rust. Enjoy the show!",
-    "Welcome! {me} here. Grab some popcorn!",
-    "Hey there! Thanks for watching {me} play.",
-    "Quack! Thanks for tuning in to watch {me}.",
+    "Quack! Welcome spectators — {me} is ready to play. Type !eval or !help for commands!",
+    "Hi spectators! Pull up a chair by the pond for {me} vs {opponent}. Try !eval or !help!",
+    "Welcome to the rail! {me} is a Rust + NNUE engine. Type !eval for search stats or !help!",
+    "Quack quack, spectators! Enjoy {me} vs {opponent} — !eval and !help are live!",
 ]
 
 GOODBYES_SPEC = [
-    "Thanks for watching!",
-    "Hope you enjoyed the game! See you next time.",
-    "Thanks for spectating! Quack!",
-    "That's all folks! Thanks for watching.",
+    "Thanks for watching {me}! See you at the pond next game!",
+    "Hope you enjoyed the show! Thanks for spectating {me}!",
+    "Thanks for watching from the rail! Quack!",
+    "That's a wrap! Thanks for tuning in to watch {me} play.",
 ]
 
 

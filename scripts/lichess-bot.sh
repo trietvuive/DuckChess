@@ -42,4 +42,4 @@ python3 "$REPO_ROOT/scripts/configure_bot.py" \
     --template "$LICHESS_BOT_DIR/config.yml" \
     --output "$LICHESS_BOT_DIR/config.yml"
 
-exec python3 lichess-bot.py "$@"
+exec python3 "$REPO_ROOT/scripts/run_bot.py" "$@"

@@ -98,10 +98,10 @@ challenge:
   max_simultaneous_games_per_user: 5
 
 greeting:
-  hello: "Hi! I'm DuckChess. Can you beat a duck at chess?"
-  goodbye: "Good game! Thanks for playing!"
-  hello_spectators: "Hi! I'm DuckChess. Are you coming to watch a duck play chess?"
-  goodbye_spectators: "Thanks for watching!"
+  hello: "Quack! Hi {opponent}, I'm {me} — a Rust + NNUE chess duck. Good luck! Type !help for commands."
+  goodbye: "Good game, {opponent}! Thanks for paddling across the board with {me}!"
+  hello_spectators: "Quack! Welcome spectators — {me} is ready to play. Type !eval or !help for commands!"
+  goodbye_spectators: "Thanks for watching {me}! See you at the pond next game!"
 
 matchmaking:
   allow_matchmaking: true
