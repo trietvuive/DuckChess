@@ -23,6 +23,10 @@ impl PvTable {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.lengths.fill(0);
+    }
+
     #[inline]
     pub(super) fn clear_ply(&mut self, ply: usize) {
         if ply <= MAX_PLY {

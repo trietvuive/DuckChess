@@ -78,6 +78,10 @@ impl KillerMoves {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.moves.fill([PackedMove::NONE; 2]);
+    }
+
     #[inline]
     pub(super) fn clear_ply(&mut self, ply: usize) {
         if ply < MAX_PLY {
@@ -125,6 +129,14 @@ impl CounterMoveTable {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        for color in &mut self.table {
+            for role in color {
+                role.fill(PackedMove::NONE);
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn set(
         &mut self,
@@ -151,6 +163,25 @@ impl HistoryTable {
     pub(super) const fn new() -> Self {
         Self {
             table: [[[0; 64]; 64]; 2],
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        for color in &mut self.table {
+            for from in color {
+                from.fill(0);
+            }
+        }
+    }
+
+    /// Decay all history scores by half toward zero between consecutive searches.
+    pub(super) fn age(&mut self) {
+        for color in &mut self.table {
+            for from in color {
+                for entry in from {
+                    *entry /= 2;
+                }
+            }
         }
     }
 
@@ -186,6 +217,25 @@ impl ContHistory {
     pub(super) fn new() -> Self {
         Self {
             table: vec![[[0i16; 64]; 6]; CONT_SLOTS].into_boxed_slice(),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        for slot in &mut self.table {
+            for role in slot {
+                role.fill(0);
+            }
+        }
+    }
+
+    /// Decay all continuation history scores by half toward zero between consecutive searches.
+    pub(super) fn age(&mut self) {
+        for slot in &mut self.table {
+            for role in slot {
+                for entry in role {
+                    *entry /= 2;
+                }
+            }
         }
     }
 
@@ -239,6 +289,29 @@ impl CaptureHistory {
     pub(super) const fn new() -> Self {
         Self {
             table: [[[[0; 6]; 64]; 6]; 2],
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        for color in &mut self.table {
+            for role in color {
+                for sq in role {
+                    sq.fill(0);
+                }
+            }
+        }
+    }
+
+    /// Decay all capture history scores by half toward zero between consecutive searches.
+    pub(super) fn age(&mut self) {
+        for color in &mut self.table {
+            for role in color {
+                for sq in role {
+                    for entry in sq {
+                        *entry /= 2;
+                    }
+                }
+            }
         }
     }
 
@@ -546,5 +619,76 @@ mod tests {
 
         assert!(scores[e4_idx] > 45_000 && scores[e4_idx] < QUIET_UNDERPROMO_BASE);
         assert!(scores[d4_idx] < -45_000 && scores[d4_idx] > BAD_CAPTURE_BASE + 15_000);
+    }
+
+    #[test]
+    fn history_tables_age_symmetrically_and_clear_completely() {
+        let pos = Chess::default();
+        let e2e4 = uci(&pos, "e2e4");
+        let d2d4 = uci(&pos, "d2d4");
+
+        let mut hist = HistoryTable::new();
+        hist.update(Color::White, &e2e4, 1_000);
+        hist.update(Color::White, &d2d4, -1_000);
+        assert_eq!(hist.get(Color::White, &e2e4), 1_000);
+        assert_eq!(hist.get(Color::White, &d2d4), -1_000);
+
+        hist.age();
+        assert_eq!(hist.get(Color::White, &e2e4), 500);
+        assert_eq!(hist.get(Color::White, &d2d4), -500);
+
+        // Repeated aging converges symmetrically to zero without negative-bias drift.
+        for _ in 0..16 {
+            hist.age();
+        }
+        assert_eq!(hist.get(Color::White, &e2e4), 0);
+        assert_eq!(hist.get(Color::White, &d2d4), 0);
+
+        hist.update(Color::White, &e2e4, 2_000);
+        hist.clear();
+        assert_eq!(hist.get(Color::White, &e2e4), 0);
+
+        // Continuation history aging and clear.
+        let mut cont = ContHistory::new();
+        let prev = Some((Color::Black, Role::Pawn, Square::E5));
+        cont.update(Color::White, prev, &e2e4, 1_200);
+        cont.update(Color::White, prev, &d2d4, -800);
+        cont.age();
+        assert_eq!(cont.get(Color::White, prev, &e2e4), 600);
+        assert_eq!(cont.get(Color::White, prev, &d2d4), -400);
+        cont.clear();
+        assert_eq!(cont.get(Color::White, prev, &e2e4), 0);
+        assert_eq!(cont.get(Color::White, prev, &d2d4), 0);
+
+        // Capture history aging and clear.
+        let cap_pos: Chess = "4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let exd5 = uci(&cap_pos, "e4d5");
+        let mut cap_hist = CaptureHistory::new();
+        cap_hist.update(Color::White, &exd5, 1_000);
+        cap_hist.age();
+        assert_eq!(cap_hist.get(Color::White, &exd5), 500);
+        cap_hist.clear();
+        assert_eq!(cap_hist.get(Color::White, &exd5), 0);
+
+        // Killers and countermoves clear cleanly.
+        let packed = PackedMove::from_move(&e2e4);
+        let mut killers = KillerMoves::new();
+        killers.add(packed, 2);
+        assert!(killers.is_killer(packed, 2));
+        killers.clear();
+        assert!(!killers.is_killer(packed, 2));
+
+        let mut cm = CounterMoveTable::new();
+        cm.set(Color::Black, Role::Pawn, Square::E5, packed);
+        assert_eq!(cm.get(Color::Black, Role::Pawn, Square::E5), packed);
+        cm.clear();
+        assert_eq!(
+            cm.get(Color::Black, Role::Pawn, Square::E5),
+            PackedMove::NONE
+        );
     }
 }

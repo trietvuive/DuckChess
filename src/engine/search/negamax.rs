@@ -67,7 +67,25 @@ pub(super) struct RootCandidate {
     pub pv: Vec<Move>,
 }
 
-/// Per-thread mutable search state used during a single `Searcher::search` call.
+/// Per-search invocation context passed to [`SearchWorker::prepare_search`].
+pub(super) struct SearchContext<'a> {
+    pub(super) tt: Arc<TranspositionTable>,
+    pub(super) evaluator: Evaluator,
+    pub(super) root_pos: &'a Chess,
+    pub(super) history: &'a [u64],
+    pub(super) root_hash: u64,
+    pub(super) external_stop: Arc<AtomicBool>,
+    pub(super) internal_stop: Arc<AtomicBool>,
+    pub(super) helper_stop: Arc<AtomicBool>,
+    pub(super) start_time: Instant,
+    pub(super) time_limit: Option<Duration>,
+    pub(super) emergency: bool,
+    pub(super) ponder: Option<Arc<PonderControl>>,
+    pub(super) node_limit: Option<u64>,
+    pub(super) global_nodes: Arc<AtomicU64>,
+}
+
+/// Per-thread mutable search state persisted across moves and reused on each search.
 pub(super) struct SearchWorker {
     pub(super) tt: Arc<TranspositionTable>,
     pub(super) evaluator: Evaluator,
@@ -105,9 +123,158 @@ pub(super) struct SearchWorker {
     pub(super) seldepth: u32,
     pub(super) aborted: bool,
     pub(super) allow_time_abort: bool,
+    pub(super) tables_warm: bool,
+}
+
+#[inline]
+fn compute_check_interval(time_limit: Option<Duration>, node_limit: Option<u64>) -> u64 {
+    let time_interval = match time_limit {
+        Some(limit) if limit <= Duration::from_millis(25) => 64,
+        Some(limit) if limit <= Duration::from_millis(100) => 256,
+        Some(limit) if limit <= Duration::from_millis(500) => 512,
+        _ => 1024,
+    };
+    node_limit.map_or(time_interval, |limit| (limit / 8).clamp(1, time_interval))
 }
 
 impl SearchWorker {
+    /// Allocate a persistent, reusable worker with zeroed history/ordering tables.
+    ///
+    /// The NNUE accumulator stack is allocated lazily on the first NNUE search and
+    /// subsequently reused via [`AccumulatorStack::reset`].
+    pub(super) fn new_persistent(
+        tt: Arc<TranspositionTable>,
+        evaluator: Evaluator,
+        is_main: bool,
+    ) -> Box<Self> {
+        let margin_scale = match evaluator.backend() {
+            EvalKind::Nnue => 2,
+            EvalKind::Material => 1,
+        };
+        let dummy_stop = Arc::new(AtomicBool::new(false));
+        Box::new(Self {
+            tt,
+            evaluator,
+            nnue_stack: None,
+            margin_scale,
+            killers: KillerMoves::new(),
+            countermoves: CounterMoveTable::new(),
+            history: HistoryTable::new(),
+            cont_history: ContHistory::new(),
+            capture_history: CaptureHistory::new(),
+            corr_hist: Box::new(CorrectionHistory::new()),
+            corr_hash_stack: CorrHashStack::empty(),
+            pv: PvTable::new(),
+            eval_stack: [EVAL_NONE; MAX_PLY + 2],
+            move_stack: [None; MAX_PLY + 2],
+            excluded_moves: [PackedMove::NONE; MAX_PLY + 2],
+            singular_exts: [0; MAX_PLY + 2],
+            root_depth: 0,
+            plies_from_null: [0; MAX_PLY + 2],
+            hash_stack: Vec::with_capacity(MAX_PLY + 64),
+            root_history_len: 0,
+            external_stop: Arc::clone(&dummy_stop),
+            internal_stop: Arc::clone(&dummy_stop),
+            helper_stop: dummy_stop,
+            is_main,
+            start_time: Instant::now(),
+            time_limit: None,
+            emergency: false,
+            ponder: None,
+            node_limit: None,
+            global_nodes: Arc::new(AtomicU64::new(0)),
+            local_nodes: 0,
+            flushed_nodes: 0,
+            check_interval: 1024,
+            seldepth: 0,
+            aborted: false,
+            allow_time_abort: false,
+            tables_warm: false,
+        })
+    }
+
+    /// Zero all persistent heuristic, ordering, and correction tables in place.
+    pub(super) fn clear_tables(&mut self) {
+        if !self.tables_warm {
+            return;
+        }
+        self.corr_hist.clear();
+        self.history.clear();
+        self.capture_history.clear();
+        self.cont_history.clear();
+        self.countermoves.clear();
+        self.killers.clear();
+        self.pv.clear();
+        self.tables_warm = false;
+    }
+
+    /// Prepare this persistent worker for a new search, aging warm history tables and
+    /// resetting per-search stacks without heap reallocations.
+    pub(super) fn prepare_search(&mut self, ctx: SearchContext<'_>) {
+        if self.tables_warm {
+            self.history.age();
+            self.capture_history.age();
+            self.cont_history.age();
+        }
+        self.tables_warm = true;
+
+        self.tt = ctx.tt;
+        self.evaluator = ctx.evaluator;
+        match ctx.evaluator.backend() {
+            EvalKind::Nnue => {
+                if let Some(ref mut stack) = self.nnue_stack {
+                    stack.reset(ctx.root_pos);
+                } else {
+                    self.nnue_stack = Some(AccumulatorStack::new(ctx.root_pos));
+                }
+                self.margin_scale = 2;
+            }
+            EvalKind::Material => {
+                self.nnue_stack = None;
+                self.margin_scale = 1;
+            }
+        }
+
+        self.killers.clear();
+        self.corr_hash_stack.reset(ctx.root_pos);
+        self.pv.clear();
+        self.eval_stack.fill(EVAL_NONE);
+        self.move_stack.fill(None);
+        self.excluded_moves.fill(PackedMove::NONE);
+        self.singular_exts.fill(0);
+        self.root_depth = 0;
+
+        self.hash_stack.clear();
+        let needed = ctx.history.len() + MAX_PLY + 2;
+        if self.hash_stack.capacity() < needed {
+            self.hash_stack.reserve(needed - self.hash_stack.capacity());
+        }
+        self.hash_stack.extend_from_slice(ctx.history);
+        if self.hash_stack.last().copied() != Some(ctx.root_hash) {
+            self.hash_stack.push(ctx.root_hash);
+        }
+        self.root_history_len = self.hash_stack.len() - 1;
+
+        self.plies_from_null.fill(0);
+        self.plies_from_null[0] = self.root_history_len;
+
+        self.external_stop = ctx.external_stop;
+        self.internal_stop = ctx.internal_stop;
+        self.helper_stop = ctx.helper_stop;
+        self.start_time = ctx.start_time;
+        self.time_limit = ctx.time_limit;
+        self.emergency = ctx.emergency;
+        self.ponder = ctx.ponder;
+        self.node_limit = ctx.node_limit;
+        self.global_nodes = ctx.global_nodes;
+        self.local_nodes = 0;
+        self.flushed_nodes = 0;
+        self.check_interval = compute_check_interval(ctx.time_limit, ctx.node_limit);
+        self.seldepth = 0;
+        self.aborted = false;
+        self.allow_time_abort = false;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         tt: Arc<TranspositionTable>,
@@ -135,14 +302,7 @@ impl SearchWorker {
         // Index of the root position in `hash_stack`.
         let root_history_len = hash_stack.len() - 1;
 
-        let time_interval = match time_limit {
-            Some(limit) if limit <= Duration::from_millis(25) => 64,
-            Some(limit) if limit <= Duration::from_millis(100) => 256,
-            Some(limit) if limit <= Duration::from_millis(500) => 512,
-            _ => 1024,
-        };
-        let check_interval =
-            node_limit.map_or(time_interval, |limit| (limit / 8).clamp(1, time_interval));
+        let check_interval = compute_check_interval(time_limit, node_limit);
         let (nnue_stack, margin_scale) = match evaluator.backend() {
             EvalKind::Nnue => (Some(AccumulatorStack::new(root_pos)), 2),
             EvalKind::Material => (None, 1),
@@ -188,6 +348,7 @@ impl SearchWorker {
             seldepth: 0,
             aborted: false,
             allow_time_abort: false,
+            tables_warm: true,
         }
     }
 

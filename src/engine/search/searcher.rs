@@ -11,8 +11,7 @@ use crate::engine::eval::{EvalKind, Evaluator};
 use crate::engine::position_hash;
 use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB, TranspositionTable};
 
-use super::corrhist::CorrectionHistory;
-use super::negamax::{SearchWorker, Window};
+use super::negamax::{SearchContext, SearchWorker, Window};
 use super::types::{
     DEFAULT_MOVE_OVERHEAD_MS, DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_DEPTH,
     MAX_MOVE_OVERHEAD_MS, MAX_MULTI_PV, MAX_RANDOMNESS, MAX_THREADS, MIN_MOVE_OVERHEAD_MS,
@@ -32,11 +31,12 @@ pub struct TimeBudget {
     pub emergency: bool,
 }
 
-/// Stateful search engine holding transposition table and search configuration.
+/// Stateful search engine holding transposition table, persistent worker state,
+/// and search configuration.
 pub struct Searcher {
     tt: Arc<TranspositionTable>,
     evaluator: Evaluator,
-    corr_hist: Option<Box<CorrectionHistory>>,
+    main_worker: Box<SearchWorker>,
     num_threads: usize,
     multi_pv: usize,
     randomness: u32,
@@ -51,10 +51,13 @@ impl Searcher {
 
     #[must_use]
     pub fn with_hash_mb(size_mb: usize) -> Self {
+        let tt = Arc::new(TranspositionTable::new(size_mb));
+        let evaluator = Evaluator::new();
+        let main_worker = SearchWorker::new_persistent(Arc::clone(&tt), evaluator, true);
         Self {
-            tt: Arc::new(TranspositionTable::new(size_mb)),
-            evaluator: Evaluator::new(),
-            corr_hist: Some(Box::new(CorrectionHistory::new())),
+            tt,
+            evaluator,
+            main_worker,
             num_threads: 1,
             multi_pv: 1,
             randomness: 0,
@@ -64,9 +67,7 @@ impl Searcher {
 
     pub fn clear(&mut self) {
         self.tt.clear();
-        if let Some(ref mut corr_hist) = self.corr_hist {
-            corr_hist.clear();
-        }
+        self.main_worker.clear_tables();
     }
 
     pub fn set_hash_mb(&mut self, size_mb: usize) {
@@ -75,9 +76,13 @@ impl Searcher {
             // Drop the previous table before allocating the new one so large hash
             // resizes do not transiently double peak RAM.
             if self.tt.size_mb() > MIN_HASH_MB && clamped > MIN_HASH_MB {
-                self.tt = Arc::new(TranspositionTable::new(MIN_HASH_MB));
+                let tmp = Arc::new(TranspositionTable::new(MIN_HASH_MB));
+                self.main_worker.tt = Arc::clone(&tmp);
+                self.tt = tmp;
             }
-            self.tt = Arc::new(TranspositionTable::new(clamped));
+            let new_tt = Arc::new(TranspositionTable::new(clamped));
+            self.main_worker.tt = Arc::clone(&new_tt);
+            self.tt = new_tt;
         }
     }
 
@@ -125,8 +130,9 @@ impl Searcher {
     pub fn set_eval_kind(&mut self, kind: EvalKind) {
         if kind != self.evaluator.backend() {
             self.evaluator.set_backend(kind);
-            if let Some(ref mut corr_hist) = self.corr_hist {
-                corr_hist.clear();
+            self.main_worker.clear_tables();
+            if kind == EvalKind::Material {
+                self.main_worker.nnue_stack = None;
             }
         }
     }
@@ -349,50 +355,59 @@ impl Searcher {
         let helper_stop = Arc::new(AtomicBool::new(false));
         let global_nodes = Arc::new(AtomicU64::new(0));
 
-        let corr_hist = self
-            .corr_hist
-            .take()
-            .unwrap_or_else(|| Box::new(CorrectionHistory::new()));
-
-        let mut main_worker = Box::new(SearchWorker::new(
-            Arc::clone(&self.tt),
-            self.evaluator,
-            pos,
+        self.main_worker.prepare_search(SearchContext {
+            tt: Arc::clone(&self.tt),
+            evaluator: self.evaluator,
+            root_pos: pos,
             history,
             root_hash,
-            corr_hist,
-            Arc::clone(&stop),
-            Arc::clone(&internal_stop),
-            Arc::clone(&helper_stop),
-            true,
+            external_stop: Arc::clone(&stop),
+            internal_stop: Arc::clone(&internal_stop),
+            helper_stop: Arc::clone(&helper_stop),
             start_time,
-            hard_limit,
+            time_limit: hard_limit,
             emergency,
-            ponder.clone(),
-            limits.nodes,
-            Arc::clone(&global_nodes),
-        ));
+            ponder: ponder.clone(),
+            node_limit: limits.nodes,
+            global_nodes: Arc::clone(&global_nodes),
+        });
 
-        let skip_helpers = time_budget.is_some_and(|b| b.emergency || b.hard < MIN_HELPER_BUDGET);
+        let is_pondering = ponder.as_ref().is_some_and(|p| !p.is_hit());
+        let single_forced_move = root_moves.len() == 1
+            && !is_pondering
+            && limits.depth.is_none()
+            && limits.nodes.is_none()
+            && !limits.infinite
+            && limits.mate.is_none();
+        let skip_helpers = stop.load(Ordering::Relaxed)
+            || single_forced_move
+            || (!is_pondering
+                && time_budget.is_some_and(|b| b.emergency || b.hard < MIN_HELPER_BUDGET));
         let num_helpers = if skip_helpers {
             0
         } else {
             self.num_threads.saturating_sub(1)
         };
-        let result = if num_helpers == 0 {
-            self.run_main_iterative(
-                &mut main_worker,
+        let multi_pv = self.multi_pv;
+        let randomness = self.randomness;
+
+        if num_helpers == 0 {
+            run_main_iterative(
+                &mut self.main_worker,
                 pos,
                 &root_moves,
                 max_depth,
                 limits,
                 time_budget,
+                multi_pv,
+                randomness,
                 &mut on_info,
             )
         } else {
             let tt = Arc::clone(&self.tt);
             let evaluator = self.evaluator;
             let node_limit = limits.nodes;
+            let main_worker = &mut self.main_worker;
 
             std::thread::scope(|scope| {
                 for helper_idx in 0..num_helpers {
@@ -430,270 +445,271 @@ impl Searcher {
                     });
                 }
 
-                let res = self.run_main_iterative(
-                    &mut main_worker,
+                let res = run_main_iterative(
+                    main_worker,
                     pos,
                     &root_moves,
                     max_depth,
                     limits,
                     time_budget,
+                    multi_pv,
+                    randomness,
                     &mut on_info,
                 );
                 helper_stop.store(true, Ordering::Relaxed);
                 internal_stop.store(true, Ordering::Relaxed);
                 res
             })
-        };
-        self.corr_hist = Some(main_worker.corr_hist);
-        result
+        }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_main_iterative<F: FnMut(&SearchInfo)>(
-        &self,
-        worker: &mut SearchWorker,
-        pos: &Chess,
-        root_moves: &[Move],
-        max_depth: u32,
-        limits: &SearchLimits,
-        time_budget: Option<TimeBudget>,
-        on_info: &mut F,
-    ) -> SearchResult {
-        let num_pvs = self.multi_pv.clamp(1, root_moves.len());
-        let mut best_result = SearchResult {
-            best_move: Some(root_moves[0].clone()),
-            ponder_move: None,
-            score: 0,
-            depth: 0,
-            nodes: 0,
-            pv: vec![root_moves[0].clone()],
-        };
+#[allow(clippy::too_many_arguments)]
+fn run_main_iterative<F: FnMut(&SearchInfo)>(
+    worker: &mut SearchWorker,
+    pos: &Chess,
+    root_moves: &[Move],
+    max_depth: u32,
+    limits: &SearchLimits,
+    time_budget: Option<TimeBudget>,
+    multi_pv: usize,
+    randomness: u32,
+    on_info: &mut F,
+) -> SearchResult {
+    let num_pvs = multi_pv.clamp(1, root_moves.len());
+    let mut best_result = SearchResult {
+        best_move: Some(root_moves[0].clone()),
+        ponder_move: None,
+        score: 0,
+        depth: 0,
+        nodes: 0,
+        pv: vec![root_moves[0].clone()],
+    };
 
-        let mut prev_scores: Vec<i32> = vec![0; num_pvs];
-        let mut prev_moves: Vec<Option<Move>> = vec![None; num_pvs];
-        let mut prev_iter_best_move: Option<Move> = None;
-        let mut prev_iter_score: i32 = 0;
-        let mut stable_iters: u32 = 0;
+    let mut prev_scores: Vec<i32> = vec![0; num_pvs];
+    let mut prev_moves: Vec<Option<Move>> = vec![None; num_pvs];
+    let mut prev_iter_best_move: Option<Move> = None;
+    let mut prev_iter_score: i32 = 0;
+    let mut stable_iters: u32 = 0;
 
-        for depth in 1..=max_depth {
-            // Allow depth 1 to complete unless externally stopped or node-capped.
-            worker.allow_time_abort = depth > 1;
-            if worker.poll_limits() {
-                break;
-            }
-            worker.seldepth = 0;
+    for depth in 1..=max_depth {
+        // Allow depth 1 to complete unless externally stopped or node-capped.
+        worker.allow_time_abort = depth > 1;
+        if worker.poll_limits() {
+            break;
+        }
+        worker.seldepth = 0;
 
-            let mut excluded: Vec<Move> = Vec::with_capacity(num_pvs);
-            let mut iter_lines: Vec<(Move, i32, Vec<Move>)> = Vec::with_capacity(num_pvs);
+        let mut excluded: Vec<Move> = Vec::with_capacity(num_pvs);
+        let mut iter_lines: Vec<(Move, i32, Vec<Move>)> = Vec::with_capacity(num_pvs);
 
-            for pv_idx in 0..num_pvs {
-                let prev_score = prev_scores[pv_idx];
-                let mut preferred = prev_moves[pv_idx].clone();
+        for pv_idx in 0..num_pvs {
+            let prev_score = prev_scores[pv_idx];
+            let mut preferred = prev_moves[pv_idx].clone();
 
-                let mut delta = 50;
-                let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
-                    (
-                        (prev_score - delta).max(-INFINITY),
-                        (prev_score + delta).min(INFINITY),
-                    )
-                } else {
-                    (-INFINITY, INFINITY)
-                };
-
-                let outcome = loop {
-                    let out = worker.search_root(
-                        pos,
-                        root_moves,
-                        &excluded,
-                        depth as i32,
-                        Window { alpha, beta },
-                        preferred.as_ref(),
-                    );
-                    if worker.aborted {
-                        break None;
-                    }
-                    if out.score <= alpha && alpha > -INFINITY {
-                        beta = (alpha + beta) / 2;
-                        alpha = (alpha - delta).max(-INFINITY);
-                        delta = (delta * 2).min(INFINITY);
-                    } else if out.score >= beta && beta < INFINITY {
-                        if out.best_move.is_some() {
-                            preferred = out.best_move;
-                        }
-                        beta = (beta + delta).min(INFINITY);
-                        delta = (delta * 2).min(INFINITY);
-                    } else {
-                        break Some(out);
-                    }
-                };
-
-                let Some(out) = outcome else {
-                    break;
-                };
-                let Some(mv) = out.best_move else {
-                    break;
-                };
-
-                prev_scores[pv_idx] = out.score;
-                prev_moves[pv_idx] = Some(mv.clone());
-                excluded.push(mv.clone());
-                iter_lines.push((mv, out.score, out.pv));
-            }
-
-            if worker.aborted || iter_lines.len() < num_pvs {
-                break;
-            }
-
-            iter_lines.sort_by_key(|a| std::cmp::Reverse(a.1));
-            let elapsed = worker.start_time.elapsed();
-            let nodes = worker.total_nodes();
-            let nps = compute_nps(nodes, elapsed);
-            let hashfull = self.tt.hashfull();
-
-            for (idx, (mv, score, pv)) in iter_lines.iter().enumerate() {
-                prev_scores[idx] = *score;
-                prev_moves[idx] = Some(mv.clone());
-                let info = SearchInfo {
-                    depth,
-                    seldepth: worker.seldepth.max(depth),
-                    multipv: idx + 1,
-                    score: Score::from_raw(*score),
-                    nodes,
-                    nps,
-                    hashfull,
-                    time: elapsed,
-                    pv: pv.clone(),
-                };
-                on_info(&info);
-            }
-
-            let (top_move, top_score, top_pv) = iter_lines.remove(0);
-
-            let best_move_changed = depth >= 2 && prev_iter_best_move.as_ref() != Some(&top_move);
-            let score_drop = depth >= 2
-                && prev_iter_score.abs() < MATE_THRESHOLD
-                && top_score.abs() < MATE_THRESHOLD
-                && (prev_iter_score - top_score) >= 30 * worker.margin_scale;
-
-            if best_move_changed {
-                stable_iters = 0;
-            } else if depth >= 2 {
-                stable_iters += 1;
-            }
-            prev_iter_best_move = Some(top_move.clone());
-            prev_iter_score = top_score;
-
-            best_result = SearchResult {
-                best_move: Some(top_move),
-                ponder_move: top_pv.get(1).cloned(),
-                score: top_score,
-                depth,
-                nodes,
-                pv: top_pv,
+            let mut delta = 50;
+            let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
+                (
+                    (prev_score - delta).max(-INFINITY),
+                    (prev_score + delta).min(INFINITY),
+                )
+            } else {
+                (-INFINITY, INFINITY)
             };
 
-            if should_stop_on_mate(best_result.score, depth, num_pvs, limits) {
-                break;
-            }
-
-            // Stop immediately after depth 1 if only one legal move exists (timed/unrestricted
-            // games) once the active clock is running (not while pondering on opponent's time).
-            if root_moves.len() == 1
-                && worker.clock_elapsed().is_some()
-                && limits.depth.is_none()
-                && limits.nodes.is_none()
-                && !limits.infinite
-                && limits.mate.is_none()
-            {
-                break;
-            }
-
-            // Time management: while pondering (`clock_elapsed()` is `None`), keep deepening.
-            // Once the active clock is running, stop immediately on emergency low clock or hard
-            // limit, and scale soft limit by best-move stability/instability (never past hard limit).
-            if let Some(budget) = time_budget
-                && let Some(clock_elapsed) = worker.clock_elapsed()
-            {
-                if budget.emergency || clock_elapsed >= budget.hard {
-                    break;
-                }
-
-                let effective_soft = if limits.movetime.is_some() {
-                    budget.soft
-                } else {
-                    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
-                    if best_move_changed && score_drop {
-                        Duration::from_millis((soft_ms.saturating_mul(180)) / 100)
-                    } else if best_move_changed || score_drop {
-                        Duration::from_millis((soft_ms.saturating_mul(140)) / 100)
-                    } else if stable_iters >= 6 && depth >= 5 {
-                        Duration::from_millis(((soft_ms.saturating_mul(75)) / 100).max(1))
-                    } else if stable_iters >= 4 && depth >= 5 {
-                        Duration::from_millis(((soft_ms.saturating_mul(82)) / 100).max(1))
-                    } else if stable_iters >= 2 && depth >= 5 {
-                        Duration::from_millis(((soft_ms.saturating_mul(90)) / 100).max(1))
-                    } else {
-                        budget.soft
-                    }
-                    .min(budget.hard)
-                };
-
-                if clock_elapsed >= effective_soft {
-                    break;
-                }
-            }
-        }
-
-        // Stop Lazy SMP helpers immediately once main iterative deepening finishes.
-        worker.helper_stop.store(true, Ordering::Relaxed);
-
-        // Apply fast randomness scout pass once at the final completed depth.
-        if self.randomness > 0
-            && best_result.depth >= 1
-            && root_moves.len() > 1
-            && !worker.aborted
-            && !time_budget.is_some_and(|b| b.emergency)
-            && let Some(ref bm) = best_result.best_move
-        {
-            worker.allow_time_abort = true;
-            if !worker.poll_limits() {
-                let candidates = worker.collect_random_candidates(
+            let outcome = loop {
+                let out = worker.search_root(
                     pos,
                     root_moves,
-                    best_result.depth as i32,
-                    bm,
-                    best_result.score,
-                    best_result.pv.clone(),
-                    self.randomness,
+                    &excluded,
+                    depth as i32,
+                    Window { alpha, beta },
+                    preferred.as_ref(),
                 );
-                if !candidates.is_empty() {
-                    let chosen = &candidates[rand::random_range(0..candidates.len())];
-                    best_result.best_move = Some(chosen.mv.clone());
-                    best_result.score = chosen.score;
-                    best_result.ponder_move = chosen.pv.get(1).cloned();
-                    best_result.pv = chosen.pv.clone();
+                if worker.aborted {
+                    break None;
                 }
-            }
+                if out.score <= alpha && alpha > -INFINITY {
+                    beta = (alpha + beta) / 2;
+                    alpha = (alpha - delta).max(-INFINITY);
+                    delta = (delta * 2).min(INFINITY);
+                } else if out.score >= beta && beta < INFINITY {
+                    if out.best_move.is_some() {
+                        preferred = out.best_move;
+                    }
+                    beta = (beta + delta).min(INFINITY);
+                    delta = (delta * 2).min(INFINITY);
+                } else {
+                    break Some(out);
+                }
+            };
+
+            let Some(out) = outcome else {
+                break;
+            };
+            let Some(mv) = out.best_move else {
+                break;
+            };
+
+            prev_scores[pv_idx] = out.score;
+            prev_moves[pv_idx] = Some(mv.clone());
+            excluded.push(mv.clone());
+            iter_lines.push((mv, out.score, out.pv));
         }
 
-        // Recover a legal ponder move from the TT if the final PV only contains the best move.
-        if best_result.ponder_move.is_none()
-            && let Some(ref bm) = best_result.best_move
+        if worker.aborted || iter_lines.len() < num_pvs {
+            break;
+        }
+
+        iter_lines.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let elapsed = worker.start_time.elapsed();
+        let nodes = worker.total_nodes();
+        let nps = compute_nps(nodes, elapsed);
+        let hashfull = worker.tt.hashfull();
+
+        for (idx, (mv, score, pv)) in iter_lines.iter().enumerate() {
+            prev_scores[idx] = *score;
+            prev_moves[idx] = Some(mv.clone());
+            let info = SearchInfo {
+                depth,
+                seldepth: worker.seldepth.max(depth),
+                multipv: idx + 1,
+                score: Score::from_raw(*score),
+                nodes,
+                nps,
+                hashfull,
+                time: elapsed,
+                pv: pv.clone(),
+            };
+            on_info(&info);
+        }
+
+        let (top_move, top_score, top_pv) = iter_lines.remove(0);
+
+        let best_move_changed = depth >= 2 && prev_iter_best_move.as_ref() != Some(&top_move);
+        let score_drop = depth >= 2
+            && prev_iter_score.abs() < MATE_THRESHOLD
+            && top_score.abs() < MATE_THRESHOLD
+            && (prev_iter_score - top_score) >= 30 * worker.margin_scale;
+
+        if best_move_changed {
+            stable_iters = 0;
+        } else if depth >= 2 {
+            stable_iters += 1;
+        }
+        prev_iter_best_move = Some(top_move.clone());
+        prev_iter_score = top_score;
+
+        best_result = SearchResult {
+            best_move: Some(top_move),
+            ponder_move: top_pv.get(1).cloned(),
+            score: top_score,
+            depth,
+            nodes,
+            pv: top_pv,
+        };
+
+        if should_stop_on_mate(best_result.score, depth, num_pvs, limits) {
+            break;
+        }
+
+        // Stop immediately after depth 1 if only one legal move exists (timed/unrestricted
+        // games) once the active clock is running (not while pondering on opponent's time).
+        if root_moves.len() == 1
+            && worker.clock_elapsed().is_some()
+            && limits.depth.is_none()
+            && limits.nodes.is_none()
+            && !limits.infinite
+            && limits.mate.is_none()
         {
-            let mut next_pos = pos.clone();
-            next_pos.play_unchecked(bm);
-            let next_hash = position_hash(&next_pos);
-            if let Some(entry) = self.tt.probe(next_hash)
-                && let Some(pm) = entry.best_move.to_move(&next_pos)
-            {
-                best_result.ponder_move = Some(pm);
-            }
+            break;
         }
 
-        worker.flush_nodes();
-        best_result.nodes = worker.total_nodes();
-        best_result
+        // Time management: while pondering (`clock_elapsed()` is `None`), keep deepening.
+        // Once the active clock is running, stop immediately on emergency low clock or hard
+        // limit, and scale soft limit by best-move stability/instability (never past hard limit).
+        if let Some(budget) = time_budget
+            && let Some(clock_elapsed) = worker.clock_elapsed()
+        {
+            if budget.emergency || clock_elapsed >= budget.hard {
+                break;
+            }
+
+            let effective_soft = if limits.movetime.is_some() {
+                budget.soft
+            } else {
+                let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
+                if best_move_changed && score_drop {
+                    Duration::from_millis((soft_ms.saturating_mul(180)) / 100)
+                } else if best_move_changed || score_drop {
+                    Duration::from_millis((soft_ms.saturating_mul(140)) / 100)
+                } else if stable_iters >= 6 && depth >= 5 {
+                    Duration::from_millis(((soft_ms.saturating_mul(75)) / 100).max(1))
+                } else if stable_iters >= 4 && depth >= 5 {
+                    Duration::from_millis(((soft_ms.saturating_mul(82)) / 100).max(1))
+                } else if stable_iters >= 2 && depth >= 5 {
+                    Duration::from_millis(((soft_ms.saturating_mul(90)) / 100).max(1))
+                } else {
+                    budget.soft
+                }
+                .min(budget.hard)
+            };
+
+            if clock_elapsed >= effective_soft {
+                break;
+            }
+        }
     }
+
+    // Stop Lazy SMP helpers immediately once main iterative deepening finishes.
+    worker.helper_stop.store(true, Ordering::Relaxed);
+
+    // Apply fast randomness scout pass once at the final completed depth.
+    if randomness > 0
+        && best_result.depth >= 1
+        && root_moves.len() > 1
+        && !worker.aborted
+        && !time_budget.is_some_and(|b| b.emergency)
+        && let Some(ref bm) = best_result.best_move
+    {
+        worker.allow_time_abort = true;
+        if !worker.poll_limits() {
+            let candidates = worker.collect_random_candidates(
+                pos,
+                root_moves,
+                best_result.depth as i32,
+                bm,
+                best_result.score,
+                best_result.pv.clone(),
+                randomness,
+            );
+            if !candidates.is_empty() {
+                let chosen = &candidates[rand::random_range(0..candidates.len())];
+                best_result.best_move = Some(chosen.mv.clone());
+                best_result.score = chosen.score;
+                best_result.ponder_move = chosen.pv.get(1).cloned();
+                best_result.pv = chosen.pv.clone();
+            }
+        }
+    }
+
+    // Recover a legal ponder move from the TT if the final PV only contains the best move.
+    if best_result.ponder_move.is_none()
+        && let Some(ref bm) = best_result.best_move
+    {
+        let mut next_pos = pos.clone();
+        next_pos.play_unchecked(bm);
+        let next_hash = position_hash(&next_pos);
+        if let Some(entry) = worker.tt.probe(next_hash)
+            && let Some(pm) = entry.best_move.to_move(&next_pos)
+        {
+            best_result.ponder_move = Some(pm);
+        }
+    }
+
+    worker.flush_nodes();
+    best_result.nodes = worker.total_nodes();
+    best_result
 }
 
 impl Default for Searcher {

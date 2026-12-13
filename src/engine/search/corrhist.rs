@@ -222,12 +222,30 @@ pub(super) struct CorrHashStack {
 }
 
 impl CorrHashStack {
+    /// Create an empty stack (must be initialized via [`Self::reset`] before evaluation).
+    #[must_use]
+    pub(super) const fn empty() -> Self {
+        Self {
+            entries: [CorrHashes {
+                pawn: 0,
+                non_pawn: [0; 2],
+            }; HASH_STACK_CAP],
+            ply: 0,
+        }
+    }
+
     /// Initialize the stack with the root position's structural hashes at ply 0.
     #[must_use]
     pub(super) fn new(root_pos: &Chess) -> Self {
         let mut entries = [CorrHashes::default(); HASH_STACK_CAP];
         entries[0] = CorrHashes::from_board(root_pos.board());
         Self { entries, ply: 0 }
+    }
+
+    /// Reset the stack to ply 0 with `root_pos`'s structural hashes.
+    pub(super) fn reset(&mut self, root_pos: &Chess) {
+        self.entries[0] = CorrHashes::from_board(root_pos.board());
+        self.ply = 0;
     }
 
     /// Push an O(1) incrementally updated hash entry for `mv` played from `prev_pos`.
