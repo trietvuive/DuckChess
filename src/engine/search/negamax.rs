@@ -17,6 +17,7 @@ use crate::engine::eval::{
 use crate::engine::tt::{PackedMove, TTEntry, TTFlag, TranspositionTable};
 
 use super::corrhist::{CorrKeys, CorrectionHistory};
+use super::movepicker::{MAX_BAD_CAPTURES, MovePicker, PlyMoveBuf};
 use super::ordering::{
     CaptureHistory, ContHistory, CounterMoveTable, HistoryTable, KillerMoves, MAX_MOVES, PrevMove,
     history_bonus, pick_next_move_fast, score_moves_fast, score_tactical_move_fast,
@@ -94,6 +95,7 @@ pub(super) struct SearchWorker {
     pub(super) cont_history: ContHistory,
     pub(super) capture_history: CaptureHistory,
     pub(super) corr_hist: Box<CorrectionHistory>,
+    pub(super) move_bufs: Box<[PlyMoveBuf]>,
     pub(super) pv: PvTable,
     pub(super) eval_stack: [i32; MAX_PLY + 2],
     pub(super) move_stack: [Option<PrevMove>; MAX_PLY + 2],
@@ -159,6 +161,10 @@ impl SearchWorker {
             cont_history: ContHistory::new(),
             capture_history: CaptureHistory::new(),
             corr_hist: Box::new(CorrectionHistory::new()),
+            move_bufs: (0..MAX_PLY + 2)
+                .map(|_| PlyMoveBuf::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             pv: PvTable::new(),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
@@ -318,6 +324,10 @@ impl SearchWorker {
             cont_history: ContHistory::new(),
             capture_history: CaptureHistory::new(),
             corr_hist,
+            move_bufs: (0..MAX_PLY + 2)
+                .map(|_| PlyMoveBuf::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             pv: PvTable::new(),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
@@ -1275,55 +1285,29 @@ impl SearchWorker {
             }
         }
 
-        // Stage 2: Generate and score all remaining legal moves directly from FastPos bitboards.
-        let mut legals = FastMoveList::new();
-        pos.generate_legal_moves(&mut legals);
-        if legals.is_empty() {
-            return if in_check {
-                -MATE_SCORE + ply as i32
-            } else {
-                DRAW_SCORE
-            };
-        }
-
-        if let Some(tt_mv) = searched_tt_mv
-            && let Some(pos_idx) = legals.iter().position(|&m| m == tt_mv)
-        {
-            legals.swap_remove(pos_idx);
-        }
-        if in_excluded
-            && let Some(pos_idx) = legals.iter().position(|&m| m.to_packed() == excluded_move)
-        {
-            legals.swap_remove(pos_idx);
-        }
-
-        let mut scores = [0i32; MAX_MOVES];
-        score_moves_fast(
-            pos,
-            &legals,
-            &mut scores,
-            PackedMove::NONE,
-            ply,
-            &self.killers,
+        // Stage 2: Staged MovePicker (good captures -> killers/countermove -> quiets -> bad captures).
+        let mut picker = MovePicker::new(
+            searched_tt_mv,
+            excluded_move,
+            self.killers.pair(ply),
             countermove,
+            in_check,
+        );
+
+        let mut quiet_count = 0usize;
+        let mut capture_count = 0usize;
+        let mut pruned_any = false;
+
+        while let Some(picked) = picker.next(
+            pos,
+            &mut self.move_bufs[ply],
             &self.history,
             &self.cont_history,
             prev1,
             prev2,
             &self.capture_history,
-        );
-
-        let mut tried_quiets = [0u8; MAX_MOVES];
-        let mut quiet_count = 0usize;
-        let mut tried_captures = [0u8; MAX_MOVES];
-        let mut capture_count = 0usize;
-        let mut pruned_any = false;
-
-        let count = legals.len().min(MAX_MOVES);
-        for i in 0..count {
-            pick_next_move_fast(&mut legals, &mut scores, i);
-            let mv = legals[i];
-            let move_score = scores[i];
+        ) {
+            let mv = picked.mv;
             let is_quiet = mv.is_quiet();
             let packed = mv.to_packed();
             let gives_check = pos.gives_check(mv);
@@ -1365,8 +1349,8 @@ impl SearchWorker {
                         continue;
                     }
                 } else if mv.is_capture() && !mv.is_promotion() && depth <= 6 {
-                    // Capture SEE Pruning at low depth.
-                    if move_score < 0 {
+                    // Capture SEE Pruning at low depth: good captures already proved SEE >= 0.
+                    if picked.is_bad_capture {
                         if !see_ge_fast(pos, mv, -90 * depth) {
                             pruned_any = true;
                             continue;
@@ -1516,8 +1500,8 @@ impl SearchWorker {
                                 -bonus,
                             );
                         }
-                        for &prev_idx in &tried_quiets[..quiet_count] {
-                            let prev_mv = legals[usize::from(prev_idx)];
+                        for qi in 0..quiet_count {
+                            let prev_mv = self.move_bufs[ply].tried_quiets[qi];
                             self.update_quiet_history(
                                 side,
                                 prev_mv,
@@ -1542,8 +1526,8 @@ impl SearchWorker {
                             -bonus,
                         );
                     }
-                    for &prev_idx in &tried_captures[..capture_count] {
-                        let prev_mv = legals[usize::from(prev_idx)];
+                    for ci in 0..capture_count {
+                        let prev_mv = self.move_bufs[ply].tried_captures[ci];
                         if let Some(victim) = pos.captured_role(prev_mv) {
                             self.capture_history.update_fast(
                                 side,
@@ -1559,10 +1543,10 @@ impl SearchWorker {
             }
 
             if is_quiet && quiet_count < MAX_MOVES {
-                tried_quiets[quiet_count] = i as u8;
+                self.move_bufs[ply].tried_quiets[quiet_count] = mv;
                 quiet_count += 1;
-            } else if mv.is_capture() && capture_count < MAX_MOVES {
-                tried_captures[capture_count] = i as u8;
+            } else if mv.is_capture() && capture_count < MAX_BAD_CAPTURES {
+                self.move_bufs[ply].tried_captures[capture_count] = mv;
                 capture_count += 1;
             }
         }
@@ -1730,34 +1714,39 @@ impl SearchWorker {
         // Fast tactical generation: when not in check and no pawns are on the pre-promotion
         // rank, `generate_captures_not_in_check()` yields the exact set of legal captures
         // directly from bitboards without generating quiet or castling moves.
-        let mut legals = FastMoveList::new();
-        if low_piece_stalemate_risk {
-            pos.generate_legal_moves(&mut legals);
-            if legals.is_empty() {
-                return DRAW_SCORE;
-            }
-        } else if in_check || pos.has_promoting_pawn() {
-            pos.generate_legal_moves(&mut legals);
-        } else {
-            pos.generate_captures_not_in_check(&mut legals);
-        }
-        if in_check && legals.is_empty() {
-            return -MATE_SCORE + ply as i32;
-        }
-
         let side = pos.turn();
-        let mut candidates = [(0u8, 0i32); MAX_MOVES];
-        let mut n_candidates = 0usize;
-        for (idx, &mv) in legals.iter().enumerate().take(MAX_MOVES) {
-            if !in_check && mv.is_quiet() {
-                continue;
+        let n_candidates = {
+            let buf = &mut self.move_bufs[ply];
+            if low_piece_stalemate_risk {
+                pos.generate_legal_moves(&mut buf.moves);
+                if buf.moves.is_empty() {
+                    return DRAW_SCORE;
+                }
+            } else if in_check || pos.has_promoting_pawn() {
+                pos.generate_legal_moves(&mut buf.moves);
+            } else {
+                pos.generate_captures_not_in_check(&mut buf.moves);
             }
-            candidates[n_candidates] = (
-                idx as u8,
-                score_tactical_move_fast(pos, mv, side, tt_move, &self.capture_history),
-            );
-            n_candidates += 1;
-        }
+            if in_check && buf.moves.is_empty() {
+                return -MATE_SCORE + ply as i32;
+            }
+
+            let raw_len = buf.moves.len().min(MAX_MOVES);
+            let mv_slice = buf.moves.as_mut_slice();
+            let mut n = 0usize;
+            for read in 0..raw_len {
+                let mv = mv_slice[read];
+                if !in_check && mv.is_quiet() {
+                    continue;
+                }
+                mv_slice[n] = mv;
+                buf.scores[n] =
+                    score_tactical_move_fast(pos, mv, side, tt_move, &self.capture_history);
+                n += 1;
+            }
+            buf.moves.truncate(n);
+            n
+        };
 
         let mut best_move = PackedMove::NONE;
         let (delta_scale, delta_margin) = if self.margin_scale >= 2 {
@@ -1768,17 +1757,23 @@ impl SearchWorker {
 
         for i in 0..n_candidates {
             // Incremental selection sort over tactical candidates.
-            let mut best_idx = i;
-            for j in (i + 1)..n_candidates {
-                if candidates[j].1 > candidates[best_idx].1 {
-                    best_idx = j;
+            let mv = {
+                let buf = &mut self.move_bufs[ply];
+                let scores = &mut buf.scores[..n_candidates];
+                let mut best_idx = i;
+                let mut best_score = scores[i];
+                for (offset, &s) in scores[i + 1..].iter().enumerate() {
+                    if s > best_score {
+                        best_score = s;
+                        best_idx = i + 1 + offset;
+                    }
                 }
-            }
-            if best_idx != i {
-                candidates.swap(i, best_idx);
-            }
-
-            let mv = legals[usize::from(candidates[i].0)];
+                if best_idx != i {
+                    buf.moves.swap(i, best_idx);
+                    scores.swap(i, best_idx);
+                }
+                buf.moves[i]
+            };
 
             // Pre-play pruning in quiescence: SEE < 0 and delta pruning before make_move.
             if !in_check && !mv.is_promotion() {

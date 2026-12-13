@@ -2,6 +2,7 @@
 
 pub(crate) mod corrhist;
 mod movegen;
+mod movepicker;
 mod negamax;
 mod ordering;
 mod pv;

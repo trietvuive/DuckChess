@@ -18,14 +18,14 @@ use super::types::MAX_PLY;
 pub(super) const MAX_MOVES: usize = 256;
 
 const TT_MOVE_SCORE: i32 = 1_000_000;
-const CAPTURE_PROMO_BASE: i32 = 500_000;
-const QUIET_PROMO_BASE: i32 = 400_000;
-const GOOD_CAPTURE_BASE: i32 = 200_000;
-const KILLER_PRIMARY_SCORE: i32 = 90_000;
-const KILLER_SECONDARY_SCORE: i32 = 80_000;
-const COUNTERMOVE_SCORE: i32 = 70_000;
-const QUIET_UNDERPROMO_BASE: i32 = 50_000;
-const BAD_CAPTURE_BASE: i32 = -100_000;
+pub(super) const CAPTURE_PROMO_BASE: i32 = 500_000;
+pub(super) const QUIET_PROMO_BASE: i32 = 400_000;
+pub(super) const GOOD_CAPTURE_BASE: i32 = 200_000;
+pub(super) const KILLER_PRIMARY_SCORE: i32 = 90_000;
+pub(super) const KILLER_SECONDARY_SCORE: i32 = 80_000;
+pub(super) const COUNTERMOVE_SCORE: i32 = 70_000;
+pub(super) const QUIET_UNDERPROMO_BASE: i32 = 50_000;
+pub(super) const BAD_CAPTURE_BASE: i32 = -100_000;
 const MAX_HISTORY: i32 = 16_384;
 const MAX_HISTORY_BONUS: i32 = 2_500;
 const CONT_SLOTS: usize = 24 * 64;
@@ -99,6 +99,15 @@ impl KillerMoves {
         if ply < MAX_PLY && !mv.is_none() && self.moves[ply][0] != mv {
             self.moves[ply][1] = self.moves[ply][0];
             self.moves[ply][0] = mv;
+        }
+    }
+
+    #[inline]
+    pub(super) fn pair(&self, ply: usize) -> [PackedMove; 2] {
+        if ply < MAX_PLY {
+            self.moves[ply]
+        } else {
+            [PackedMove::NONE; 2]
         }
     }
 

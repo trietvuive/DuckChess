@@ -378,6 +378,13 @@ impl FastMoveList {
     }
 
     #[inline]
+    pub const fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
@@ -1725,6 +1732,182 @@ impl FastPos {
         })
     }
 
+    /// O(1) legality check for a packed quiet move (killers / countermove), returning
+    /// `Some(FastMove)` iff `pm` represents a legal non-capture, non-promotion move in `self`
+    /// (including Standard and Chess960 castling) without generating any move list.
+    #[inline]
+    #[must_use]
+    pub fn decode_legal_quiet(&self, pm: PackedMove) -> Option<FastMove> {
+        self.decode_legal_quiet_inner(pm, None)
+    }
+
+    /// O(1) legality check for a packed quiet move (killers / countermove) when
+    /// `!self.is_check()`, using a caller-cached `pinned` bitboard so non-king
+    /// moves skip `is_attacked_by()` entirely.
+    #[inline]
+    #[must_use]
+    pub fn decode_legal_quiet_with_pinned(
+        &self,
+        pm: PackedMove,
+        pinned: Bitboard,
+    ) -> Option<FastMove> {
+        debug_assert!(!self.is_check());
+        let res = self.decode_legal_quiet_inner(pm, Some(pinned));
+        debug_assert_eq!(res, self.decode_legal_quiet(pm));
+        res
+    }
+
+    #[inline(always)]
+    fn decode_legal_quiet_inner(
+        &self,
+        pm: PackedMove,
+        pinned_not_in_check: Option<Bitboard>,
+    ) -> Option<FastMove> {
+        if pm.is_none() {
+            return None;
+        }
+        let raw = pm.raw();
+        // Promotions are never quiet moves.
+        if ((raw >> 12) & 0x7) != 0 {
+            return None;
+        }
+        let from = Square::new(u32::from(raw & 0x3F));
+        let to = Square::new(u32::from((raw >> 6) & 0x3F));
+        if from == to {
+            return None;
+        }
+
+        let us = self.turn;
+        let them = !us;
+        let moved_code = self.mailbox[from as usize];
+        if moved_code == EMPTY || code_color(moved_code) != us {
+            return None;
+        }
+        let role = code_role(moved_code);
+        let target_code = self.mailbox[to as usize];
+
+        // Castling: king square -> own rook square.
+        if role == Role::King && target_code == piece_code(us, Role::Rook) {
+            let side = if from.file() < to.file() {
+                CastlingSide::KingSide
+            } else {
+                CastlingSide::QueenSide
+            };
+            if self.castling_rook(us, side) != Some(to) {
+                return None;
+            }
+            if !self.is_castling_legal(us, from, to, side) {
+                return None;
+            }
+            return Some(if side == CastlingSide::KingSide {
+                FastMove::castle_ks(from, to)
+            } else {
+                FastMove::castle_qs(from, to)
+            });
+        }
+
+        // Quiet moves must land on an empty square.
+        if target_code != EMPTY {
+            return None;
+        }
+
+        let our_king = self.king_of(us)?;
+        let occ = self.occupied;
+        let mut is_double_push = false;
+
+        match role {
+            Role::Pawn => {
+                let promo_rank = match us {
+                    Color::White => Rank::Eighth,
+                    Color::Black => Rank::First,
+                };
+                if to.rank() == promo_rank {
+                    return None;
+                }
+                let delta = i32::from(u8::from(to)) - i32::from(u8::from(from));
+                match us {
+                    Color::White => {
+                        if delta == 8 {
+                            // Single push.
+                        } else if delta == 16 && from.rank() == Rank::Second {
+                            let mid = Square::new(u32::from(from) + 8);
+                            if self.mailbox[mid as usize] != EMPTY {
+                                return None;
+                            }
+                            is_double_push = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                    Color::Black => {
+                        if delta == -8 {
+                            // Single push.
+                        } else if delta == -16 && from.rank() == Rank::Seventh {
+                            let mid = Square::new(u32::from(from) - 8);
+                            if self.mailbox[mid as usize] != EMPTY {
+                                return None;
+                            }
+                            is_double_push = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Role::Knight => {
+                if !attacks::knight_attacks(from).contains(to) {
+                    return None;
+                }
+            }
+            Role::Bishop => {
+                if !attacks::bishop_attacks(from, occ).contains(to) {
+                    return None;
+                }
+            }
+            Role::Rook => {
+                if !attacks::rook_attacks(from, occ).contains(to) {
+                    return None;
+                }
+            }
+            Role::Queen => {
+                if !attacks::queen_attacks(from, occ).contains(to) {
+                    return None;
+                }
+            }
+            Role::King => {
+                if !attacks::king_attacks(from).contains(to) {
+                    return None;
+                }
+                let occ_no_king = occ ^ Bitboard::from_square(from);
+                if self.is_attacked_by(to, them, occ_no_king) {
+                    return None;
+                }
+                return Some(FastMove::quiet(from, to));
+            }
+        }
+
+        // Legality for non-king quiet moves: when `!in_check` and `pinned` is cached,
+        // moving `from -> to` can only expose `our_king` if `from` is pinned and `to`
+        // leaves the pin ray; otherwise fall back to full `is_attacked_by`.
+        if let Some(pinned) = pinned_not_in_check {
+            debug_assert_eq!(pinned, self.compute_pinned(our_king, them));
+            if pinned.contains(from) && !attacks::aligned(our_king, from, to) {
+                return None;
+            }
+        } else {
+            let occ_after = (occ ^ Bitboard::from_square(from)) | Bitboard::from_square(to);
+            if self.is_attacked_by(our_king, them, occ_after) {
+                return None;
+            }
+        }
+
+        Some(if is_double_push {
+            FastMove::double_push(from, to)
+        } else {
+            FastMove::quiet(from, to)
+        })
+    }
+
     /// Verify path clearance and king safety for castling (Standard and Chess960).
     #[inline]
     fn is_castling_legal(&self, us: Color, king: Square, rook: Square, side: CastlingSide) -> bool {
@@ -2093,6 +2276,292 @@ impl FastPos {
 
         // 7. King captures.
         self.push_king_captures(king, enemy, them, occ, moves);
+    }
+
+    /// Generate all legal captures (normal, EP, capture-promotions) PLUS quiet queen
+    /// promotions when `!self.is_check()`. Disjoint from and complementary to
+    /// [`Self::generate_legal_quiets_and_underpromos`].
+    ///
+    /// Returns the computed `pinned` bitboard so callers (e.g. staged `MovePicker`)
+    /// can pass it into [`Self::generate_legal_quiets_and_underpromos_with_pinned`]
+    /// without recomputing pins.
+    pub fn generate_legal_captures_and_qpromos(&self, moves: &mut FastMoveList) -> Bitboard {
+        debug_assert!(!self.is_check());
+        moves.clear();
+
+        let us = self.turn;
+        let enemy = !us;
+        let us_bb = self.us();
+        let them = self.them();
+        let occ = self.occupied;
+
+        let Some(king) = self.king_of(us) else {
+            return Bitboard::EMPTY;
+        };
+
+        let pinned = self.compute_pinned(king, enemy);
+        let our_pawns = us_bb & self.by_role[0];
+
+        // 1. En passant captures.
+        if let Some(ep_to) = self.ep_square_raw() {
+            let ep_attackers = our_pawns & attacks::pawn_attacks(enemy, ep_to);
+            let enemy_ortho = them & self.rooks_and_queens();
+            let enemy_diag = them & self.bishops_and_queens();
+            for from in ep_attackers {
+                let cap_sq = Square::from_coords(ep_to.file(), from.rank());
+                let occ_after = (occ ^ Bitboard::from_square(from) ^ Bitboard::from_square(cap_sq))
+                    | Bitboard::from_square(ep_to);
+                if (attacks::rook_attacks(king, occ_after) & enemy_ortho).is_empty()
+                    && (attacks::bishop_attacks(king, occ_after) & enemy_diag).is_empty()
+                {
+                    moves.push(FastMove::en_passant(from, ep_to));
+                }
+            }
+        }
+
+        // 2. Normal pawn captures and capture-promotions (west then east).
+        let (west_caps, west_back, east_caps, east_back) = match us {
+            Color::White => (
+                Bitboard((our_pawns & NOT_FILE_A).0 << 7) & them,
+                -7i32,
+                Bitboard((our_pawns & NOT_FILE_H).0 << 9) & them,
+                -9i32,
+            ),
+            Color::Black => (
+                Bitboard((our_pawns & NOT_FILE_A).0 >> 9) & them,
+                9i32,
+                Bitboard((our_pawns & NOT_FILE_H).0 >> 7) & them,
+                7i32,
+            ),
+        };
+        push_pawn_captures(king, pinned, west_caps, west_back, moves);
+        push_pawn_captures(king, pinned, east_caps, east_back, moves);
+
+        // 3. Quiet queen promotions.
+        let empty = !occ;
+        let (q_promos, push_back) = match us {
+            Color::White => (
+                Bitboard((our_pawns & Bitboard::from_rank(Rank::Seventh)).0 << 8) & empty,
+                -8i32,
+            ),
+            Color::Black => (
+                Bitboard((our_pawns & Bitboard::from_rank(Rank::Second)).0 >> 8) & empty,
+                8i32,
+            ),
+        };
+        for to in q_promos {
+            let from = Square::new((to as u32).wrapping_add_signed(push_back));
+            if pinned.contains(from) && !attacks::aligned(king, from, to) {
+                continue;
+            }
+            moves.push(FastMove::promotion(from, to, Role::Queen, false));
+        }
+
+        // 4. Knight captures.
+        for from in (us_bb & self.by_role[1]) & !pinned {
+            for to in attacks::knight_attacks(from) & them {
+                moves.push(FastMove::capture(from, to));
+            }
+        }
+
+        // 5. Bishop captures.
+        for from in us_bb & self.by_role[2] {
+            let mut targets = attacks::bishop_attacks(from, occ) & them;
+            if targets.is_empty() {
+                continue;
+            }
+            if pinned.contains(from) {
+                targets &= attacks::ray(king, from);
+            }
+            for to in targets {
+                moves.push(FastMove::capture(from, to));
+            }
+        }
+
+        // 6. Rook captures.
+        for from in us_bb & self.by_role[3] {
+            let mut targets = attacks::rook_attacks(from, occ) & them;
+            if targets.is_empty() {
+                continue;
+            }
+            if pinned.contains(from) {
+                targets &= attacks::ray(king, from);
+            }
+            for to in targets {
+                moves.push(FastMove::capture(from, to));
+            }
+        }
+
+        // 7. Queen captures.
+        for from in us_bb & self.by_role[4] {
+            let mut targets = attacks::queen_attacks(from, occ) & them;
+            if targets.is_empty() {
+                continue;
+            }
+            if pinned.contains(from) {
+                targets &= attacks::ray(king, from);
+            }
+            for to in targets {
+                moves.push(FastMove::capture(from, to));
+            }
+        }
+
+        // 8. King captures.
+        self.push_king_captures(king, enemy, them, occ, moves);
+        pinned
+    }
+
+    /// Generate all legal quiet moves (pawn pushes, double pushes, piece quiets, castling)
+    /// PLUS quiet underpromotions (`R, B, N`) when `!self.is_check()`. Disjoint from and
+    /// complementary to [`Self::generate_legal_captures_and_qpromos`].
+    pub fn generate_legal_quiets_and_underpromos(&self, moves: &mut FastMoveList) {
+        debug_assert!(!self.is_check());
+        let Some(king) = self.king_of(self.turn) else {
+            moves.clear();
+            return;
+        };
+        let pinned = self.compute_pinned(king, !self.turn);
+        self.generate_legal_quiets_and_underpromos_with_pinned(pinned, moves);
+    }
+
+    /// Same as [`Self::generate_legal_quiets_and_underpromos`] using a caller-cached
+    /// `pinned` bitboard from [`Self::generate_legal_captures_and_qpromos`].
+    pub fn generate_legal_quiets_and_underpromos_with_pinned(
+        &self,
+        pinned: Bitboard,
+        moves: &mut FastMoveList,
+    ) {
+        debug_assert!(!self.is_check());
+        moves.clear();
+
+        let us = self.turn;
+        let enemy = !us;
+        let us_bb = self.us();
+        let occ = self.occupied;
+        let empty = !occ;
+
+        let Some(king) = self.king_of(us) else {
+            return;
+        };
+
+        debug_assert_eq!(pinned, self.compute_pinned(king, enemy));
+        let our_pawns = us_bb & self.by_role[0];
+
+        // 1. Quiet pawn pushes, quiet underpromotions (R/B/N), and double pushes.
+        if our_pawns.any() {
+            let (single, single_back, double, double_back) = match us {
+                Color::White => {
+                    let s = Bitboard(our_pawns.0 << 8) & empty;
+                    let d = Bitboard((s & Bitboard::from_rank(Rank::Third)).0 << 8) & empty;
+                    (s, -8i32, d, -16i32)
+                }
+                Color::Black => {
+                    let s = Bitboard(our_pawns.0 >> 8) & empty;
+                    let d = Bitboard((s & Bitboard::from_rank(Rank::Sixth)).0 >> 8) & empty;
+                    (s, 8i32, d, 16i32)
+                }
+            };
+
+            for to in single & !Bitboard::BACKRANKS {
+                let from = Square::new((to as u32).wrapping_add_signed(single_back));
+                if pinned.contains(from) && !attacks::aligned(king, from, to) {
+                    continue;
+                }
+                moves.push(FastMove::quiet(from, to));
+            }
+            let underpromos = single & Bitboard::BACKRANKS;
+            if underpromos.any() {
+                for to in underpromos {
+                    let from = Square::new((to as u32).wrapping_add_signed(single_back));
+                    if pinned.contains(from) && !attacks::aligned(king, from, to) {
+                        continue;
+                    }
+                    moves.push(FastMove::promotion(from, to, Role::Rook, false));
+                    moves.push(FastMove::promotion(from, to, Role::Bishop, false));
+                    moves.push(FastMove::promotion(from, to, Role::Knight, false));
+                }
+            }
+            for to in double {
+                let from = Square::new((to as u32).wrapping_add_signed(double_back));
+                if pinned.contains(from) && !attacks::aligned(king, from, to) {
+                    continue;
+                }
+                moves.push(FastMove::double_push(from, to));
+            }
+        }
+
+        // 2. Knight quiets.
+        for from in (us_bb & self.by_role[1]) & !pinned {
+            for to in attacks::knight_attacks(from) & empty {
+                moves.push(FastMove::quiet(from, to));
+            }
+        }
+
+        // 3. Bishop quiets.
+        for from in us_bb & self.by_role[2] {
+            let mut dst = attacks::bishop_attacks(from, occ) & empty;
+            if pinned.contains(from) {
+                dst &= attacks::ray(king, from);
+            }
+            for to in dst {
+                moves.push(FastMove::quiet(from, to));
+            }
+        }
+
+        // 4. Rook quiets.
+        for from in us_bb & self.by_role[3] {
+            let mut dst = attacks::rook_attacks(from, occ) & empty;
+            if pinned.contains(from) {
+                dst &= attacks::ray(king, from);
+            }
+            for to in dst {
+                moves.push(FastMove::quiet(from, to));
+            }
+        }
+
+        // 5. Queen quiets.
+        for from in us_bb & self.by_role[4] {
+            let mut dst = attacks::queen_attacks(from, occ) & empty;
+            if pinned.contains(from) {
+                dst &= attacks::ray(king, from);
+            }
+            for to in dst {
+                moves.push(FastMove::quiet(from, to));
+            }
+        }
+
+        // 6. King quiets.
+        let occ_no_king = occ ^ Bitboard::from_square(king);
+        for to in attacks::king_attacks(king) & empty {
+            if !self.is_attacked_by(to, enemy, occ_no_king) {
+                moves.push(FastMove::quiet(king, to));
+            }
+        }
+
+        // 7. Castling (KS then QS).
+        let rights = self.castling_rights();
+        let ks_bit = if us == Color::White {
+            CASTLE_WK
+        } else {
+            CASTLE_BK
+        };
+        let qs_bit = if us == Color::White {
+            CASTLE_WQ
+        } else {
+            CASTLE_BQ
+        };
+        if (rights & ks_bit) != 0
+            && let Some(rook) = self.castling_rook(us, CastlingSide::KingSide)
+            && self.is_castling_legal(us, king, rook, CastlingSide::KingSide)
+        {
+            moves.push(FastMove::castle_ks(king, rook));
+        }
+        if (rights & qs_bit) != 0
+            && let Some(rook) = self.castling_rook(us, CastlingSide::QueenSide)
+            && self.is_castling_legal(us, king, rook, CastlingSide::QueenSide)
+        {
+            moves.push(FastMove::castle_qs(king, rook));
+        }
     }
 
     fn generate_captures_in_check(&self, checkers: Bitboard, moves: &mut FastMoveList) {

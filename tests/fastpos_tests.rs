@@ -134,7 +134,7 @@ fn verify_position_invariants(fp: &mut FastPos, chess: &Chess, rng: &mut XorShif
         fen_dbg()
     );
 
-    // 2. Exact capture move list match.
+    // 2. Exact capture move list match + disjoint split (captures+qpromos U quiets+underpromos).
     let expected_caps = chess.capture_moves();
     let mut actual_caps = FastMoveList::new();
     fp.generate_captures(&mut actual_caps);
@@ -146,13 +146,52 @@ fn verify_position_invariants(fp: &mut FastPos, chess: &Chess, rng: &mut XorShif
         fen_dbg()
     );
 
-    // 3. PackedMove round-trip for every legal move + random probe fuzzing.
+    if !fp.is_check() {
+        let mut split_caps = FastMoveList::new();
+        let mut split_quiets = FastMoveList::new();
+        let pinned = fp.generate_legal_captures_and_qpromos(&mut split_caps);
+        fp.generate_legal_quiets_and_underpromos_with_pinned(pinned, &mut split_quiets);
+        let mut split_quiets_wrapper = FastMoveList::new();
+        fp.generate_legal_quiets_and_underpromos(&mut split_quiets_wrapper);
+        assert_eq!(
+            split_quiets.as_slice(),
+            split_quiets_wrapper.as_slice(),
+            "split quiet movegen pinned vs wrapper mismatch on {}",
+            fen_dbg()
+        );
+        let mut union: Vec<u16> = split_caps
+            .iter()
+            .chain(split_quiets.iter())
+            .map(|m| m.raw())
+            .collect();
+        let union_len = union.len();
+        union.sort_unstable();
+        union.dedup();
+        assert_eq!(
+            union.len(),
+            union_len,
+            "split movegen overlap on {}",
+            fen_dbg()
+        );
+        let mut full: Vec<u16> = actual_legals.iter().map(|m| m.raw()).collect();
+        full.sort_unstable();
+        assert_eq!(union, full, "split movegen union mismatch on {}", fen_dbg());
+    }
+
+    // 3. PackedMove + decode_legal_quiet round-trip for every legal move + random probe fuzzing.
     for &fmv in actual_legals.iter() {
         let pm = fmv.to_packed();
         assert_eq!(
             fp.decode_packed_move(pm),
             Some(fmv),
             "decode_packed_move failed for {fmv:?} on {}",
+            fen_dbg()
+        );
+        let expected_quiet = fmv.is_quiet().then_some(fmv);
+        assert_eq!(
+            fp.decode_legal_quiet(pm),
+            expected_quiet,
+            "decode_legal_quiet mismatch for {fmv:?} on {}",
             fen_dbg()
         );
     }
@@ -165,6 +204,12 @@ fn verify_position_invariants(fp: &mut FastPos, chess: &Chess, rng: &mut XorShif
             fast_dec,
             ref_dec,
             "decode_packed_move mismatch for raw={raw:#06x} on {}",
+            fen_dbg()
+        );
+        assert_eq!(
+            fp.decode_legal_quiet(pm),
+            fp.decode_packed_move(pm).filter(|m| m.is_quiet()),
+            "decode_legal_quiet random probe mismatch for raw={raw:#06x} on {}",
             fen_dbg()
         );
     }
@@ -391,6 +436,78 @@ fn fastpos_differential_fuzz_against_shakmaty() {
         verified_moves >= 8_000,
         "expected >=8000 make/unmake checks, got {verified_moves}"
     );
+}
+
+#[test]
+fn decode_legal_quiet_exhaustive_64x64x8_matches_generate_legal_moves() {
+    let fens = [
+        (
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            CastlingMode::Standard,
+        ),
+        (
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            CastlingMode::Standard,
+        ),
+        (
+            "r1bq1rk1/ppp1b1pp/2n1p3/3pPp2/3P4/2N2N2/PPP1BPPP/R1BQ1RK1 w - f6 0 8",
+            CastlingMode::Standard,
+        ),
+        ("1n1r3k/2P5/8/8/8/8/8/2K5 w - - 0 1", CastlingMode::Standard),
+        ("4r2k/8/8/8/8/4N3/3R4/4K3 w - - 0 1", CastlingMode::Standard),
+        ("4r2k/8/8/8/6b1/8/8/4K3 w - - 0 1", CastlingMode::Standard),
+        (
+            "r3k2r/8/8/8/8/2b5/8/R3K2R w KQkq - 0 1",
+            CastlingMode::Standard,
+        ),
+        (
+            "rk2r2q/pppppppp/8/8/8/8/PPPPPPPP/RK2R2Q w AEae - 0 1",
+            CastlingMode::Chess960,
+        ),
+        ("6k1/8/8/8/8/8/8/rR3K1R w BH - 0 1", CastlingMode::Chess960),
+        ("4k3/8/8/8/8/8/8/R4KR1 w AG - 0 1", CastlingMode::Chess960),
+    ];
+
+    for (fen, mode) in fens {
+        let chess = parse_fen(fen, mode);
+        let fp = FastPos::from_chess(&chess);
+        let mut legals = FastMoveList::new();
+        fp.generate_legal_moves(&mut legals);
+        let expected_quiets = legals.iter().filter(|m| m.is_quiet()).count();
+
+        let pinned_opt = if fp.is_check() {
+            None
+        } else {
+            let mut tmp = FastMoveList::new();
+            Some(fp.generate_legal_captures_and_qpromos(&mut tmp))
+        };
+
+        let mut found = 0usize;
+        for promo in 0u16..8 {
+            for from in 0u16..64 {
+                for to in 0u16..64 {
+                    let pm = PackedMove::from_raw(from | (to << 6) | (promo << 12));
+                    let actual = fp.decode_legal_quiet(pm);
+                    let expected = fp.decode_packed_move(pm).filter(|m| m.is_quiet());
+                    assert_eq!(
+                        actual, expected,
+                        "decode_legal_quiet mismatch for from={from} to={to} promo={promo} on {fen}"
+                    );
+                    if let Some(pinned) = pinned_opt {
+                        assert_eq!(
+                            fp.decode_legal_quiet_with_pinned(pm, pinned),
+                            expected,
+                            "decode_legal_quiet_with_pinned mismatch for from={from} to={to} promo={promo} on {fen}"
+                        );
+                    }
+                    if actual.is_some() {
+                        found += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(found, expected_quiets, "quiet count mismatch on {fen}");
+    }
 }
 
 #[test]
