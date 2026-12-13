@@ -1482,8 +1482,10 @@ impl SearchWorker {
                     }
 
                     // Futility Pruning (uses TT-refined eval, consistent with RFP/Razoring/NMP).
-                    if depth <= 4 && alpha.abs() < MATE_THRESHOLD {
-                        let fp_margin = (120 + 110 * depth) * self.margin_scale;
+                    // Calibrated directly in NNUE v2 internal units (EVAL_SCALE = 400, ~180-208/pawn)
+                    // without `margin_scale = 2` inflation; also fits `EvalKind::Material` centipawns.
+                    if depth <= 6 && alpha.abs() < MATE_THRESHOLD {
+                        let fp_margin = 120 + 110 * depth;
                         if eval + fp_margin <= alpha {
                             pruned_any = true;
                             continue;
