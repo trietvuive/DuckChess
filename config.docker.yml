@@ -104,18 +104,21 @@ greeting:
   goodbye_spectators: "Thanks for watching!"
 
 matchmaking:
-  allow_matchmaking: false
+  allow_matchmaking: true
   allow_during_games: false
-  challenge_variant: "random"
-  challenge_timeout: 30
+  challenge_variant: "standard"
+  # Minutes of idle time before issuing a bot challenge (min 1; lichess-bot warns below 15 due to Lichess's 100 bot games/day cap).
+  challenge_timeout: 10
   challenge_initial_time:
     - 60
     - 180
+    - 300
   challenge_increment:
     - 1
     - 2
-  opponent_rating_difference: 300
+    - 3
+  opponent_rating_difference: 400
   rating_preference: "none"
-  challenge_mode: "random"
-  challenge_filter: none
+  challenge_mode: "rated"
+  challenge_filter: "fine"
   include_challenge_block_list: false
