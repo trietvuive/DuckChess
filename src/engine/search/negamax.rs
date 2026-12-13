@@ -109,7 +109,7 @@ pub(super) struct SearchWorker {
     pub(super) eval_stack: [i32; MAX_PLY + 2],
     pub(super) move_stack: [Option<PrevMove>; MAX_PLY + 2],
     pub(super) excluded_moves: [PackedMove; MAX_PLY + 2],
-    pub(super) singular_exts: [u8; MAX_PLY + 2],
+    pub(super) double_exts: [u8; MAX_PLY + 2],
     pub(super) root_depth: i32,
     pub(super) plies_from_null: [usize; MAX_PLY + 2],
     pub(super) hash_stack: Vec<u64>,
@@ -179,7 +179,7 @@ impl SearchWorker {
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
             excluded_moves: [PackedMove::NONE; MAX_PLY + 2],
-            singular_exts: [0; MAX_PLY + 2],
+            double_exts: [0; MAX_PLY + 2],
             root_depth: 0,
             plies_from_null: [0; MAX_PLY + 2],
             hash_stack: Vec::with_capacity(MAX_PLY + 64),
@@ -255,7 +255,7 @@ impl SearchWorker {
         self.eval_stack.fill(EVAL_NONE);
         self.move_stack.fill(None);
         self.excluded_moves.fill(PackedMove::NONE);
-        self.singular_exts.fill(0);
+        self.double_exts.fill(0);
         self.root_depth = 0;
 
         self.hash_stack.clear();
@@ -347,7 +347,7 @@ impl SearchWorker {
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
             excluded_moves: [PackedMove::NONE; MAX_PLY + 2],
-            singular_exts: [0; MAX_PLY + 2],
+            double_exts: [0; MAX_PLY + 2],
             root_depth: 0,
             plies_from_null,
             hash_stack,
@@ -596,7 +596,7 @@ impl SearchWorker {
         self.killers.clear_ply(1);
         self.move_stack[0] = None;
         self.plies_from_null[0] = self.root_history_len;
-        self.singular_exts[0] = 0;
+        self.double_exts[0] = 0;
         self.root_depth = depth;
         if self.poll_limits() {
             return RootOutcome {
@@ -683,7 +683,7 @@ impl SearchWorker {
             let gives_check = pos.gives_check(mv);
             self.move_stack[0] = Some(prev_move_of(side, mv, moved_role));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
-            self.singular_exts[1] = 0;
+            self.double_exts[1] = 0;
             self.push_nnue_move(pos, mv);
             pos.make_move_with_check(mv, gives_check);
             let child_hash = pos.hash();
@@ -842,7 +842,7 @@ impl SearchWorker {
         let side = pos.turn();
         self.move_stack[0] = None;
         self.plies_from_null[0] = self.root_history_len;
-        self.singular_exts[0] = 0;
+        self.double_exts[0] = 0;
         self.root_depth = depth;
         self.eval_stack[0] = if pos.is_check() {
             EVAL_NONE
@@ -866,7 +866,7 @@ impl SearchWorker {
             let moved_role = pos.moved_role(mv);
             self.move_stack[0] = Some(prev_move_of(side, mv, moved_role));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
-            self.singular_exts[1] = 0;
+            self.double_exts[1] = 0;
             self.push_nnue_move(pos, mv);
             pos.make_move_with_check(mv, gives_check);
             let child_hash = pos.hash();
@@ -1127,7 +1127,7 @@ impl SearchWorker {
             self.hash_stack.push(null_hash);
             self.move_stack[ply] = None;
             self.plies_from_null[ply + 1] = 0;
-            self.singular_exts[ply + 1] = self.singular_exts[ply];
+            self.double_exts[ply + 1] = self.double_exts[ply];
             self.push_nnue_null();
 
             let null_score = -self.negamax(
@@ -1208,7 +1208,7 @@ impl SearchWorker {
                     let moved_role = pos.moved_role(mv);
                     self.move_stack[ply] = Some(prev_move_of(pc_side, mv, moved_role));
                     self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
-                    self.singular_exts[ply + 1] = self.singular_exts[ply];
+                    self.double_exts[ply + 1] = self.double_exts[ply];
                     self.push_nnue_move(pos, mv);
                     pos.make_move_with_check(mv, gives_check);
                     let child_hash = pos.hash();
@@ -1296,9 +1296,10 @@ impl SearchWorker {
             let is_quiet = mv.is_quiet();
             let packed = mv.to_packed();
 
-            // Singular Extensions (+ Multi-Cut & Negative Extensions) on the Stage-1 TT move.
+            // Singular Extensions (+ Double Extensions, Multi-Cut & Negative Extensions)
+            // on the Stage-1 TT move.
             let mut extension = 0i32;
-            let mut added_singular_ext = 0u8;
+            let mut added_double_ext = 0u8;
             if !in_check
                 && !in_excluded
                 && ply > 0
@@ -1310,9 +1311,8 @@ impl SearchWorker {
                 && entry.flag != TTFlag::UpperBound
             {
                 let tt_score = score_from_tt(entry.score, ply);
-                if tt_score.abs() < MATE_THRESHOLD {
-                    let s_beta =
-                        (tt_score - 3 * depth * self.margin_scale).max(-MATE_THRESHOLD + 1);
+                if tt_score.abs() < MATE_THRESHOLD - 512 {
+                    let s_beta = (tt_score - 2 * depth).max(-MATE_THRESHOLD + 256);
                     let s_depth = (depth - 1) / 2;
 
                     let saved_eval = self.eval_stack[ply];
@@ -1330,9 +1330,13 @@ impl SearchWorker {
 
                     let max_ext_ply = (self.root_depth.max(1) as usize).saturating_mul(2);
                     if s_score < s_beta {
-                        if ply < max_ext_ply && self.singular_exts[ply] < 4 {
-                            extension = 1;
-                            added_singular_ext = 1;
+                        if ply < max_ext_ply {
+                            if !is_pv && s_score < s_beta - 25 && self.double_exts[ply] < 6 {
+                                extension = 2;
+                                added_double_ext = 1;
+                            } else {
+                                extension = 1;
+                            }
                         }
                     } else if s_beta >= beta {
                         // Multi-Cut: an alternative move also beats beta.
@@ -1349,7 +1353,7 @@ impl SearchWorker {
             let moved_role = pos.moved_role(mv);
             self.move_stack[ply] = Some(prev_move_of(side, mv, moved_role));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
-            self.singular_exts[ply + 1] = self.singular_exts[ply] + added_singular_ext;
+            self.double_exts[ply + 1] = self.double_exts[ply] + added_double_ext;
             self.push_nnue_move(pos, mv);
             pos.make_move_with_check(mv, gives_check);
             let child_hash = pos.hash();
@@ -1513,7 +1517,7 @@ impl SearchWorker {
             let moved_role = pos.moved_role(mv);
             self.move_stack[ply] = Some(prev_move_of(side, mv, moved_role));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
-            self.singular_exts[ply + 1] = self.singular_exts[ply];
+            self.double_exts[ply + 1] = self.double_exts[ply];
             self.push_nnue_move(pos, mv);
             pos.make_move_with_check(mv, gives_check);
             let child_hash = pos.hash();
