@@ -98,10 +98,10 @@ challenge:
   max_simultaneous_games_per_user: 5
 
 greeting:
-  hello: "Quack! Hi {opponent}, I'm {me} — a Rust + NNUE chess duck. Good luck! Type !help for commands."
-  goodbye: "Good game, {opponent}! Thanks for paddling across the board with {me}!"
-  hello_spectators: "Quack! Welcome spectators — {me} is ready to play. Type !eval or !help for commands!"
-  goodbye_spectators: "Thanks for watching {me}! See you at the pond next game!"
+  hello: "Hi {opponent}, I'm {me}, a chess engine written in Rust. Good luck, and type !help for commands."
+  goodbye: "Good game, {opponent}, thanks for playing."
+  hello_spectators: "Hi spectators, {me} vs {opponent}. Type !eval for the engine score or !help for commands."
+  goodbye_spectators: "Game over for {me} vs {opponent}, thanks for watching."
 
 matchmaking:
   allow_matchmaking: true

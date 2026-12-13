@@ -13,53 +13,53 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Curated, sporty, wholesome duck-themed message pools (Lichess-compliant).
+# Randomized Lichess chat message pools for DuckChess.
 PLAYER_HELLOS: tuple[str, ...] = (
-    "Quack! Hi {opponent}, I'm {me} — a Rust + NNUE chess duck. Good luck! Try !help or !quack.",
-    "Waddle on in, {opponent}! {me} is warmed up and ready for a great game. Type !help or !quack anytime!",
-    "Hey {opponent}! {me} here, paddling in from the Rust pond. Have fun — try !quack or !help!",
-    "Hello {opponent}! I'm {me}. Calm above the water, calculating furiously underneath. GLHF! (!help / !quack)",
-    "Quack quack, {opponent}! {me} reporting to the board. Wishing you a sharp game! Type !help for commands.",
-    "Hi {opponent}! {me} is fluffing its feathers for this match. Good luck and have fun! (!quack)",
-    "Welcome to the pond, {opponent}! {me} here — powered by Rust, NNUE, and bread crumbs. GLHF! Try !help.",
-    "Greetings, {opponent}! {me} has all its ducks in a row. Let's play a fun one! (!help / !quack)",
-    "Hey there, {opponent}! {me} here — may our moves be crisp and our blunders be few. Try !quack!",
-    "Quack! Ready when you are, {opponent}. {me} wishes you a great game! Type !help for commands.",
+    "Hi {opponent}, I'm {me}, a chess engine written in Rust. Good luck, and try !help or !quack.",
+    "Hey {opponent}, welcome to a game with {me}. Regular chess here, no duck variant, and !help lists commands.",
+    "Good luck, {opponent}. My name is {me}, a Rust bot with an NNUE eval, and !quack works in chat.",
+    "Quack, {opponent}. {me} here and ready when you are, and you can type !quack or !help anytime.",
+    "Hello {opponent}, hope we get a fun game. This is {me}, and !help shows the chat commands.",
+    "Nice to play you, {opponent}. I'm {me}, and typing !quack prints a short note about how I work.",
+    "Glad to get a match in, {opponent}. You're playing {me}; try !help or !quack whenever.",
+    "Good to see you on the board, {opponent}. {me} is a small Rust engine, and !help lists what works here.",
+    "Ready to play, {opponent}. Despite the name {me}, I play standard chess, and !quack works in chat.",
+    "All set on my side, {opponent}. {me} here, you can run !help or !quack anytime.",
 )
 
 PLAYER_GOODBYES_WIN: tuple[str, ...] = (
-    "Good game, {opponent}! Tough fight — thanks for playing {me}!",
-    "GG, {opponent}! That was a fun battle across the pond. Rematch anytime!",
-    "Well played, {opponent}! {me} managed to squeak this one out — thanks for the game!",
-    "Thanks for the game, {opponent}! You kept {me}'s flippers paddling hard. GG!",
-    "GG WP, {opponent}! Great sportsmanship — hope to see you back at the pond soon!",
-    "Quack! Good game, {opponent}! Thanks for a sharp match with {me}!",
+    "Good game, {opponent}, thanks for playing.",
+    "GG {opponent}, feel free to send another challenge anytime.",
+    "Well played, {opponent}, hope to catch you for another match.",
+    "Thanks for the game, {opponent}. Enjoy the rest of your day.",
+    "Nice game, {opponent}, happy to run a rematch whenever you like.",
+    "GG, {opponent}. Quack, and see you around on Lichess.",
 )
 
 PLAYER_GOODBYES_LOSS: tuple[str, ...] = (
-    "Well played, {opponent}! You outplayed this duck fair and square. GG!",
-    "GG, {opponent}! Hats off — {me} is flying back to the pond to study that one!",
-    "Great game, {opponent}! You ruffled {me}'s feathers nicely. Congrats on the win!",
-    "Tip of the beak to you, {opponent}! That was crisp play. Thanks for the game!",
-    "GG WP, {opponent}! {me} got out-quacked today — rematch anytime!",
-    "Bravo, {opponent}! Strong play against {me}. Thanks for the fun match!",
+    "Well played, {opponent}, you got me on that one.",
+    "GG {opponent}, nice win. You had the better of it today.",
+    "Congrats on the win, {opponent}, you outplayed the duck.",
+    "You got me there, {opponent}, rematch anytime if you want.",
+    "Nice win, {opponent}, well earned.",
+    "Fair play, {opponent}, you took the full point.",
 )
 
 PLAYER_GOODBYES_DRAW: tuple[str, ...] = (
-    "Good game, {opponent}! A fair split of the breadcrumbs — honor is shared!",
-    "GG, {opponent}! Neither side would budge. A hard-fought draw with {me}!",
-    "Quack! Evenly matched, {opponent}! {me} enjoyed sharing the pond on that draw!",
-    "Well played, {opponent}! Dead even from start to finish — rematch anytime?",
-    "GG WP, {opponent}! Half a point each and plenty of good chess. Thanks for playing!",
-    "Nice game, {opponent}! {me} and you split the loaf right down the middle. GG!",
+    "Good game, {opponent}, half a point each.",
+    "Even match, {opponent}. Happy to play a tiebreaker anytime.",
+    "GG {opponent}, we split the point on that one.",
+    "Hard to separate us there, {opponent}, solid draw.",
+    "A fair draw, {opponent}, thanks for the game.",
+    "Split the breadcrumbs on that one, {opponent}, gg.",
 )
 
 PLAYER_GOODBYES_FALLBACK: tuple[str, ...] = (
-    "Thanks for stopping by the pond, {opponent}! See you next game!",
-    "Good game, {opponent}! Thanks for playing with {me}. Quack!",
-    "Thanks for the match, {opponent}! Feel free to challenge {me} again anytime!",
-    "Quack! Catch you next time on the board, {opponent}!",
-    "Thanks for playing, {opponent}! {me} will be swimming right here for a rematch.",
+    "Catch you next time, {opponent}.",
+    "See you around on Lichess, {opponent}.",
+    "Challenge me again later if you want a game, {opponent}.",
+    "No worries, {opponent}, maybe we can get a game in another time.",
+    "Quack, see you next time, {opponent}.",
 )
 
 PLAYER_GOODBYE_POOLS: dict[str, tuple[str, ...]] = {
@@ -70,36 +70,36 @@ PLAYER_GOODBYE_POOLS: dict[str, tuple[str, ...]] = {
 }
 
 SPECTATOR_HELLOS: tuple[str, ...] = (
-    "Quack! Welcome spectators! {me} is in action — try !eval for engine stats or !quack for a duck fact!",
-    "Hi spectators! Pull up a chair by the pond and watch {me} vs {opponent}. Try !eval or !quack!",
-    "Welcome to the rail! {me} is a Rust + NNUE chess engine. Type !eval to peek at the search or !quack for fun!",
-    "Quack quack, spectators! Grab some popcorn for {me} vs {opponent} — !eval and !quack are live!",
-    "Hey railbirds! Thanks for watching {me} play {opponent}. Use !eval for live eval or !quack to say hi!",
-    "Welcome, everyone! {me} is paddling hard in this one — try !eval for search stats, !quack for duck lore, or !help!",
+    "Hi spectators, {me} vs {opponent}. Type !eval for the engine score, or try !quack.",
+    "Welcome to spectator chat for {me} vs {opponent}. Try !eval for search info or !quack.",
+    "Hey everyone watching {me} vs {opponent}. Both !eval and !quack work in this chat.",
+    "Spectators are welcome for {me} vs {opponent}. You can use !eval for live eval or !quack.",
+    "{me} vs {opponent} is underway. Use !eval to check the evaluation, or !quack for an engine fact.",
+    "Quack to everyone watching {me} vs {opponent}. Type !eval for search stats, or !quack for a duck fact.",
 )
 
 SPECTATOR_GOODBYES: tuple[str, ...] = (
-    "Thanks for watching {me} vs {opponent}! See you at the pond next game!",
-    "That's a wrap! Thanks for spectating {me} — quack!",
-    "Hope you enjoyed the show! Thanks for cheering from the rail!",
-    "GG everyone! Thanks for tuning in to watch {me} play!",
-    "Feathers smoothed and pieces packed up — thanks for spectating!",
-    "Quack! Thanks for watching {me} in action. Catch you next match!",
+    "Game over for {me} vs {opponent}, thanks for watching.",
+    "That finishes {me} vs {opponent}. See you in the next game.",
+    "Done for this one, appreciate everyone who watched.",
+    "GG everyone, thanks for hanging out in spectator chat.",
+    "All done here. Quack, and catch you next match.",
+    "End of the game for {me} vs {opponent}, enjoy the rest of your day.",
 )
 
 QUACK_RESPONSES: tuple[str, ...] = (
-    "Quack! Fun fact: despite the name, DuckChess plays standard chess — no rubber duck blocking your squares today!",
-    "Quack quack! DuckChess is written in Rust and evaluates positions with an embedded NNUE neural network.",
-    "Calm on the surface, paddling millions of nodes per second underneath. Quack!",
-    "Quack! DuckChess uses Lazy SMP alpha-beta search, SIMD-accelerated SCReLU NNUE, and Finny tables.",
-    "A duck walks up to a chessboard and asks: 'Got any passed pawns?' Quack!",
-    "Quack! Every DuckChess upgrade is battle-tested with SPRT before taking flight on Lichess.",
-    "Waddle, calculate, repeat! Ducks have waterproof feathers — and DuckChess has a transposition table.",
-    "Quack! Did you know mallards can sleep with one eye open? DuckChess keeps one eye on the clock with pondering!",
-    "Breadcrumbs are nice, but DuckChess prefers tasty centipawns. Quack!",
-    "Quack! DuckChess runs zero-allocation hot search loops in Rust so its flippers never miss a beat.",
-    "No fowl play here — just clean standard chess, one quack at a time!",
-    "Quack! Tip: spectators can type !eval to peek at my live search evaluation and depth.",
+    "Despite the name, I play standard chess, not the variant where a rubber duck blocks squares.",
+    "I'm written in Rust and evaluate board positions with an embedded NNUE neural network.",
+    "My search uses Lazy SMP and alpha-beta pruning, paired with a SIMD SCReLU network and Finny tables.",
+    "A duck walks up to a chessboard and asks if you have any passed pawns.",
+    "New versions have to pass an SPRT match against the previous build before going live on Lichess.",
+    "I keep a transposition table in memory so I don't have to re-search positions I've already seen.",
+    "Mallards can sleep with one eye open, and I keep pondering on during your turn for a similar reason.",
+    "Breadcrumbs are fine, though I mostly care about centipawns.",
+    "The hot search loop runs in Rust without heap allocations to keep node speed up.",
+    "Quack. Standard chess only, even if the username says otherwise.",
+    "Spectators can type !eval to check my current search evaluation and depth.",
+    "Down to seven pieces on the board, I can query Lichess's online tablebase instead of guessing the endgame.",
 )
 
 HELP_REPLY: str = (

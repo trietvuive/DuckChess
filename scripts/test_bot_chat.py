@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import ast
 import os
 from pathlib import Path
 import random
+import re
 import string
 import subprocess
 import sys
@@ -140,6 +142,85 @@ class TestMessagePools(unittest.TestCase):
         for msg in run_bot.SPECTATOR_HELLOS:
             self.assertIn("!eval", msg)
             self.assertIn("!quack", msg)
+
+    def test_chat_length_and_declauding_style(self) -> None:
+        long_sample = run_bot.build_keyword_map(
+            make_game(me="DuckChessEngine", opponent="A_TwentyCharUsername")
+        )
+        all_run_bot_messages = [
+            *run_bot.PLAYER_HELLOS,
+            *run_bot.PLAYER_GOODBYES_WIN,
+            *run_bot.PLAYER_GOODBYES_LOSS,
+            *run_bot.PLAYER_GOODBYES_DRAW,
+            *run_bot.PLAYER_GOODBYES_FALLBACK,
+            *run_bot.SPECTATOR_HELLOS,
+            *run_bot.SPECTATOR_GOODBYES,
+            *run_bot.QUACK_RESPONSES,
+            run_bot.HELP_REPLY,
+        ]
+
+        # Also inspect configure_bot.py pools without requiring PyYAML to be installed.
+        cfg_tree = ast.parse((SCRIPTS_DIR / "configure_bot.py").read_text(encoding="utf-8"))
+        cfg_pools: dict[str, list[str]] = {}
+        for node in cfg_tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in (
+                        "HELLOS",
+                        "GOODBYES",
+                        "HELLOS_SPEC",
+                        "GOODBYES_SPEC",
+                    ):
+                        cfg_pools[target.id] = ast.literal_eval(node.value)
+        self.assertEqual(set(cfg_pools), {"HELLOS", "GOODBYES", "HELLOS_SPEC", "GOODBYES_SPEC"})
+        for pool_name, pool in cfg_pools.items():
+            self.assertEqual(len(pool), len(set(pool)), f"Duplicate in configure_bot.{pool_name}")
+        for msg in cfg_pools["HELLOS"]:
+            self.assertIn("{opponent}", msg)
+            self.assertIn("{me}", msg)
+            self.assertIn("!help", msg)
+        for msg in cfg_pools["HELLOS_SPEC"]:
+            self.assertIn("!eval", msg)
+            self.assertIn("!help", msg)
+
+        # Also extract greeting strings from config.docker.yml.
+        config_lines = (REPO_ROOT / "config.docker.yml").read_text(encoding="utf-8").splitlines()
+        docker_greetings: list[str] = []
+        in_greeting = False
+        for line in config_lines:
+            if line.strip() == "greeting:":
+                in_greeting = True
+                continue
+            if in_greeting:
+                if line and not line.startswith(" "):
+                    break
+                match = re.match(r'\s+\w+:\s*"(.*)"\s*$', line)
+                if match:
+                    docker_greetings.append(match.group(1))
+        self.assertEqual(len(docker_greetings), 4)
+
+        all_messages = [
+            *all_run_bot_messages,
+            *(msg for pool in cfg_pools.values() for msg in pool),
+            *docker_greetings,
+        ]
+        for msg in all_messages:
+            rendered = msg.format_map(long_sample)
+            self.assertLessEqual(
+                len(rendered),
+                140,
+                f"Rendered message exceeds 140-char Lichess chat limit ({len(rendered)}): {rendered!r}",
+            )
+            self.assertNotIn("\u2014", msg, f"Avoid em-dash staging in chat: {msg!r}")
+            self.assertNotIn("Rust + NNUE", msg, f"Avoid stack slogan in chat: {msg!r}")
+            self.assertNotIn("battle-tested", msg.lower(), f"Avoid brochure residue: {msg!r}")
+            self.assertNotIn("quack quack", msg.lower(), f"Avoid repeated-word tic: {msg!r}")
+            without_commands = re.sub(r"![a-z]+\b", "", msg)
+            self.assertLessEqual(
+                without_commands.count("!"),
+                1,
+                f"Avoid stacked exclamation marks in chat: {msg!r}",
+            )
 
 
 class TestOutcomeAndGreetings(unittest.TestCase):
