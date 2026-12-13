@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use shakmaty::{Bitboard, Chess, Color, Move, Position, Rank, Role, attacks};
+use shakmaty::{Bitboard, CastlingSide, Chess, Color, Move, Position, Rank, Role, Square, attacks};
 
 use crate::engine::eval::nnue::AccumulatorStack;
 use crate::engine::eval::{
@@ -472,8 +472,10 @@ impl SearchWorker {
             let packed = PackedMove::from_move(&mv);
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
 
+            let gives_check = fast_gives_check(pos, &mv);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(&mv);
+            debug_assert_eq!(gives_check, child_pos.is_check());
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
@@ -483,9 +485,17 @@ impl SearchWorker {
             self.push_nnue_move(pos, &mv);
 
             let score = if i == 0 {
-                -self.negamax(&child_pos, depth - 1, -beta, -alpha, 1, true, true)
+                -self.negamax(
+                    &child_pos,
+                    depth - 1,
+                    -beta,
+                    -alpha,
+                    1,
+                    true,
+                    true,
+                    gives_check,
+                )
             } else {
-                let gives_check = child_pos.is_check();
                 let reduction = if depth >= 3 && i >= 3 && is_quiet && !in_check && !gives_check {
                     let mut r = LMR_TABLE[(depth as usize).min(63)][i.min(63)];
                     let hist = self.history.get(side, &mv);
@@ -507,12 +517,31 @@ impl SearchWorker {
                     1,
                     false,
                     true,
+                    gives_check,
                 );
                 if !self.aborted && reduction > 0 && s > alpha {
-                    s = -self.negamax(&child_pos, depth - 1, -alpha - 1, -alpha, 1, false, true);
+                    s = -self.negamax(
+                        &child_pos,
+                        depth - 1,
+                        -alpha - 1,
+                        -alpha,
+                        1,
+                        false,
+                        true,
+                        gives_check,
+                    );
                 }
                 if !self.aborted && s > alpha {
-                    s = -self.negamax(&child_pos, depth - 1, -beta, -alpha, 1, true, true);
+                    s = -self.negamax(
+                        &child_pos,
+                        depth - 1,
+                        -beta,
+                        -alpha,
+                        1,
+                        true,
+                        true,
+                        gives_check,
+                    );
                 }
                 s
             };
@@ -639,8 +668,10 @@ impl SearchWorker {
 
             let threshold = max_score.saturating_sub(window).max(-INFINITY + 1);
 
+            let gives_check = fast_gives_check(pos, mv);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
+            debug_assert_eq!(gives_check, child_pos.is_check());
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
@@ -658,6 +689,7 @@ impl SearchWorker {
                 1,
                 false,
                 true,
+                gives_check,
             );
 
             let exact = if !self.aborted && scout >= threshold {
@@ -670,6 +702,7 @@ impl SearchWorker {
                     1,
                     true,
                     true,
+                    gives_check,
                 );
                 Some(s)
             } else {
@@ -716,6 +749,7 @@ impl SearchWorker {
         ply: usize,
         is_pv: bool,
         allow_null: bool,
+        in_check: bool,
     ) -> i32 {
         if self.tick_node() {
             return 0;
@@ -727,7 +761,7 @@ impl SearchWorker {
         self.killers.clear_ply(ply + 1);
 
         let hash = self.hash_stack[self.hash_stack.len() - 1];
-        let in_check = pos.is_check();
+        debug_assert_eq!(in_check, pos.is_check());
 
         // Draw detection and mate-distance pruning at interior nodes.
         if ply > 0 {
@@ -910,6 +944,7 @@ impl SearchWorker {
                 ply + 1,
                 false,
                 false,
+                false,
             );
 
             self.pop_nnue();
@@ -985,7 +1020,8 @@ impl SearchWorker {
 
                     let saved_eval = self.eval_stack[ply];
                     self.excluded_moves[ply] = packed;
-                    let s_score = self.negamax(pos, s_depth, s_beta - 1, s_beta, ply, false, true);
+                    let s_score =
+                        self.negamax(pos, s_depth, s_beta - 1, s_beta, ply, false, true, in_check);
                     self.excluded_moves[ply] = PackedMove::NONE;
                     self.eval_stack[ply] = saved_eval;
                     self.pv.clear_ply(ply);
@@ -1012,8 +1048,10 @@ impl SearchWorker {
             }
 
             let new_depth = (depth - 1 + extension).max(0);
+            let gives_check = fast_gives_check(pos, mv);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
+            debug_assert_eq!(gives_check, child_pos.is_check());
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
@@ -1022,7 +1060,16 @@ impl SearchWorker {
             self.singular_exts[ply + 1] = self.singular_exts[ply] + added_singular_ext;
             self.push_nnue_move(pos, mv);
 
-            let score = -self.negamax(&child_pos, new_depth, -beta, -alpha, ply + 1, is_pv, true);
+            let score = -self.negamax(
+                &child_pos,
+                new_depth,
+                -beta,
+                -alpha,
+                ply + 1,
+                is_pv,
+                true,
+                gives_check,
+            );
 
             self.pop_nnue();
             self.hash_stack.pop();
@@ -1131,14 +1178,13 @@ impl SearchWorker {
         for i in 0..count {
             pick_next_move(&mut legals, &mut scores, i);
             let mv = &legals[i];
+            let move_score = scores[i];
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
             let packed = PackedMove::from_move(mv);
+            let gives_check = fast_gives_check(pos, mv);
 
-            let mut child_pos = pos.clone();
-            child_pos.play_unchecked(mv);
-            let gives_check = child_pos.is_check();
-
-            // Move-loop pruning (LMP, futility pruning, SEE pruning) for non-PV, non-checking moves.
+            // Pre-play move-loop pruning (LMP, futility pruning, SEE pruning) for non-PV,
+            // non-checking moves so pruned moves skip `pos.clone()` + `play_unchecked(mv)`.
             if !is_pv
                 && !in_check
                 && moves_searched > 0
@@ -1173,17 +1219,26 @@ impl SearchWorker {
                         pruned_any = true;
                         continue;
                     }
-                } else if mv.is_capture()
-                    && !mv.is_promotion()
-                    && depth <= 6
-                    && !see_ge(pos, mv, -90 * depth)
-                {
+                } else if mv.is_capture() && !mv.is_promotion() && depth <= 6 {
                     // Capture SEE Pruning at low depth.
-                    pruned_any = true;
-                    continue;
+                    // In `score_moves`, good captures (`see_ge(pos, mv, 0)`) always score
+                    // `>= GOOD_CAPTURE_BASE + 1600 - MAX_HISTORY > 0`, whereas bad captures
+                    // score `<= BAD_CAPTURE_BASE + 9000 + MAX_HISTORY/4 < 0`. Since
+                    // `-90 * depth < 0`, a non-negative score already proves `see_ge`.
+                    if move_score < 0 {
+                        if !see_ge(pos, mv, -90 * depth) {
+                            pruned_any = true;
+                            continue;
+                        }
+                    } else {
+                        debug_assert!(see_ge(pos, mv, -90 * depth));
+                    }
                 }
             }
 
+            let mut child_pos = pos.clone();
+            child_pos.play_unchecked(mv);
+            debug_assert_eq!(gives_check, child_pos.is_check());
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
@@ -1193,7 +1248,16 @@ impl SearchWorker {
             self.push_nnue_move(pos, mv);
 
             let score = if moves_searched == 0 {
-                -self.negamax(&child_pos, depth - 1, -beta, -alpha, ply + 1, is_pv, true)
+                -self.negamax(
+                    &child_pos,
+                    depth - 1,
+                    -beta,
+                    -alpha,
+                    ply + 1,
+                    is_pv,
+                    true,
+                    gives_check,
+                )
             } else {
                 // Logarithmic LMR for quiet non-checking moves.
                 let reduction =
@@ -1231,6 +1295,7 @@ impl SearchWorker {
                     ply + 1,
                     false,
                     true,
+                    gives_check,
                 );
 
                 // Re-search at full depth with null window if LMR failed high.
@@ -1243,12 +1308,22 @@ impl SearchWorker {
                         ply + 1,
                         false,
                         true,
+                        gives_check,
                     );
                 }
 
                 // Re-search with full window at PV nodes if null-window failed high.
                 if !self.aborted && is_pv && s > alpha {
-                    s = -self.negamax(&child_pos, depth - 1, -beta, -alpha, ply + 1, true, true);
+                    s = -self.negamax(
+                        &child_pos,
+                        depth - 1,
+                        -beta,
+                        -alpha,
+                        ply + 1,
+                        true,
+                        true,
+                        gives_check,
+                    );
                 }
                 s
             };
@@ -1383,6 +1458,7 @@ impl SearchWorker {
     }
 
     /// Recursive quiescence entry point (called from inside quiescence after a tactical move).
+    #[allow(clippy::too_many_arguments)]
     fn quiescence(
         &mut self,
         pos: &Chess,
@@ -1391,6 +1467,7 @@ impl SearchWorker {
         ply: usize,
         is_pv: bool,
         hash: u64,
+        in_check: bool,
     ) -> i32 {
         if self.tick_node() {
             return 0;
@@ -1402,7 +1479,7 @@ impl SearchWorker {
         if is_insufficient_material(pos) {
             return DRAW_SCORE;
         }
-        let in_check = pos.is_check();
+        debug_assert_eq!(in_check, pos.is_check());
         if pos.halfmoves() >= 100 && (!in_check || !pos.legal_moves().is_empty()) {
             return DRAW_SCORE;
         }
@@ -1554,13 +1631,23 @@ impl SearchWorker {
                 }
             }
 
+            let gives_check = fast_gives_check(pos, mv);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
+            debug_assert_eq!(gives_check, child_pos.is_check());
             let child_hash = position_hash(&child_pos);
             self.tt.prefetch(child_hash);
             self.push_nnue_move(pos, mv);
 
-            let score = -self.quiescence(&child_pos, -beta, -alpha, ply + 1, is_pv, child_hash);
+            let score = -self.quiescence(
+                &child_pos,
+                -beta,
+                -alpha,
+                ply + 1,
+                is_pv,
+                child_hash,
+                gives_check,
+            );
 
             self.pop_nnue();
 
@@ -1686,6 +1773,97 @@ fn gives_direct_check(pos: &Chess, mv: &Move) -> bool {
     }
 }
 
+/// Exact pre-play check detection without cloning `Chess` or calling `play_unchecked`.
+///
+/// Handles direct checks (including promoted sliders clearing `from`), discovered checks
+/// when vacating a ray to the enemy king, en passant direct + dual-vacated discovered
+/// checks, and standard/Chess960 castling rook checks.
+#[inline]
+pub(super) fn fast_gives_check(pos: &Chess, mv: &Move) -> bool {
+    let board = pos.board();
+    let us = pos.turn();
+    let Some(them_king) = board.king_of(!us) else {
+        return false;
+    };
+    let occ = board.occupied();
+    let our = board.by_color(us);
+
+    match *mv {
+        Move::Normal {
+            role,
+            from,
+            to,
+            promotion,
+            ..
+        } => {
+            let occ_after = (occ ^ Bitboard::from_square(from)) | Bitboard::from_square(to);
+            let moved_role = promotion.unwrap_or(role);
+            let direct = match moved_role {
+                Role::Pawn => attacks::pawn_attacks(us, to).contains(them_king),
+                Role::Knight => attacks::knight_attacks(to).contains(them_king),
+                Role::Bishop => attacks::bishop_attacks(to, occ_after).contains(them_king),
+                Role::Rook => attacks::rook_attacks(to, occ_after).contains(them_king),
+                Role::Queen => attacks::queen_attacks(to, occ_after).contains(them_king),
+                Role::King => false,
+            };
+            if direct {
+                return true;
+            }
+
+            // Discovered check: `from` lies on a ray from `them_king` and `to` leaves that ray.
+            let ray = attacks::ray(them_king, from);
+            if ray.any() && !ray.contains(to) {
+                if from.rank() == them_king.rank() || from.file() == them_king.file() {
+                    let our_ortho = (our & (board.rooks() | board.queens())).without(from);
+                    return (attacks::rook_attacks(them_king, occ_after) & our_ortho).any();
+                }
+                let our_diag = (our & (board.bishops() | board.queens())).without(from);
+                return (attacks::bishop_attacks(them_king, occ_after) & our_diag).any();
+            }
+            false
+        }
+        Move::EnPassant { from, to } => {
+            if attacks::pawn_attacks(us, to).contains(them_king) {
+                return true;
+            }
+            let cap_sq = Square::from_coords(to.file(), from.rank());
+            let occ_after = (occ ^ Bitboard::from_square(from) ^ Bitboard::from_square(cap_sq))
+                | Bitboard::from_square(to);
+            let our_ortho = our & (board.rooks() | board.queens());
+            if (attacks::rook_attacks(them_king, occ_after) & our_ortho).any() {
+                return true;
+            }
+            let our_diag = our & (board.bishops() | board.queens());
+            (attacks::bishop_attacks(them_king, occ_after) & our_diag).any()
+        }
+        Move::Castle { king, rook } => {
+            let side = CastlingSide::from_queen_side(rook < king);
+            let king_to = side.king_to(us);
+            let rook_to = side.rook_to(us);
+            let occ_after = (occ ^ Bitboard::from_square(king) ^ Bitboard::from_square(rook))
+                | Bitboard::from_square(king_to)
+                | Bitboard::from_square(rook_to);
+            if attacks::rook_attacks(rook_to, occ_after).contains(them_king) {
+                return true;
+            }
+            // Also guard any hypothetical Chess960 rank discovered check after king/rook vacate.
+            let our_ortho = (our & (board.rooks() | board.queens())).without(rook);
+            (attacks::rook_attacks(them_king, occ_after) & our_ortho).any()
+        }
+        Move::Put { role, to } => {
+            let occ_after = occ | Bitboard::from_square(to);
+            match role {
+                Role::Pawn => attacks::pawn_attacks(us, to).contains(them_king),
+                Role::Knight => attacks::knight_attacks(to).contains(them_king),
+                Role::Bishop => attacks::bishop_attacks(to, occ_after).contains(them_king),
+                Role::Rook => attacks::rook_attacks(to, occ_after).contains(them_king),
+                Role::Queen => attacks::queen_attacks(to, occ_after).contains(them_king),
+                Role::King => false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use shakmaty::Square;
@@ -1738,7 +1916,7 @@ mod tests {
         let stack_len_before = w.hash_stack.len();
 
         w.excluded_moves[1] = rxd5_packed;
-        let s_score = w.negamax(&pos, 3, -500, -499, 1, false, true);
+        let s_score = w.negamax(&pos, 3, -500, -499, 1, false, true, pos.is_check());
         w.excluded_moves[1] = PackedMove::NONE;
 
         assert_eq!(w.hash_stack.len(), stack_len_before);
@@ -1791,7 +1969,7 @@ mod tests {
         w2.hash_stack.push(forced_hash);
         w2.plies_from_null[1] = 0;
         w2.excluded_moves[1] = PackedMove::from_move(&only_mv);
-        let only_score = w2.negamax(&forced, 3, -200, -199, 1, false, true);
+        let only_score = w2.negamax(&forced, 3, -200, -199, 1, false, true, forced.is_check());
         w2.excluded_moves[1] = PackedMove::NONE;
         assert_eq!(only_score, -200);
     }
@@ -1915,5 +2093,95 @@ mod tests {
         );
         // Unrelated move remains 0.
         assert_eq!(w.quiet_history_score(Color::White, &e2e4, prev1, prev2), 0);
+    }
+
+    fn check_gives_check_dfs(pos: &Chess, depth: u32, tested: &mut usize) {
+        if depth == 0 {
+            return;
+        }
+        for mv in pos.legal_moves() {
+            let fast = fast_gives_check(pos, &mv);
+            let mut child = pos.clone();
+            child.play_unchecked(&mv);
+            assert_eq!(
+                fast,
+                child.is_check(),
+                "fast_gives_check mismatch for {mv:?} in {:?}",
+                shakmaty::fen::Fen::from_position(pos.clone(), shakmaty::EnPassantMode::Legal)
+            );
+            *tested += 1;
+            if depth > 1 {
+                check_gives_check_dfs(&child, depth - 1, tested);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_gives_check_matches_play_unchecked_exhaustively() {
+        use shakmaty::{CastlingMode, fen::Fen};
+
+        // 1. Kiwipete 3-ply DFS.
+        let kiwipete: Chess =
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+                .parse::<Fen>()
+                .unwrap()
+                .into_position(CastlingMode::Standard)
+                .unwrap();
+        let mut tested = 0usize;
+        check_gives_check_dfs(&kiwipete, 3, &mut tested);
+        assert!(
+            tested > 90_000,
+            "expected >90k Kiwipete moves, got {tested}"
+        );
+
+        // 2. All 20 BENCH_FENS 2-ply DFS.
+        let mut bench_tested = 0usize;
+        for fen in crate::uci::debug::BENCH_FENS {
+            let pos: Chess = fen
+                .parse::<Fen>()
+                .unwrap()
+                .into_position(CastlingMode::Standard)
+                .unwrap();
+            check_gives_check_dfs(&pos, 2, &mut bench_tested);
+        }
+        assert!(bench_tested > 10_000);
+
+        // 3. Explicit edge cases: EP checks (direct, rank, file, diagonal discovered),
+        //    promotions (including straight push where vacated `from` clears slider ray!),
+        //    standard castling checks, and Chess960 castling checks.
+        let edge_fens = [
+            // EP direct check (e5xd6+)
+            ("8/2k5/8/3pP3/8/8/8/4K3 w - d6 0 1", CastlingMode::Standard),
+            // EP rank discovered check (both pawns vanish on 5th rank!)
+            ("8/8/8/R2pP2k/8/8/8/4K3 w - d6 0 1", CastlingMode::Standard),
+            // EP diagonal discovered check
+            ("7k/8/8/3pP3/2B5/8/8/4K3 w - d6 0 1", CastlingMode::Standard),
+            // EP file discovered check (captured pawn uncovers rook on d-file)
+            (
+                "3k4/8/8/3pP3/8/8/3R4/4K3 w - d6 0 1",
+                CastlingMode::Standard,
+            ),
+            // Straight promotion where pawn vacates `from` (e7) between promoted e8=Q/R and e4 king!
+            ("8/4P3/8/8/4k3/8/8/4K3 w - - 0 1", CastlingMode::Standard),
+            // Capture promotion + discovered check
+            ("3r3k/4P3/8/8/8/8/8/4K2B w - - 0 1", CastlingMode::Standard),
+            // Standard O-O and O-O-O rook checks
+            ("8/8/8/5k2/8/8/8/R3K2R w KQ - 0 1", CastlingMode::Standard),
+            ("8/8/8/3k4/8/8/8/R3K2R w KQ - 0 1", CastlingMode::Standard),
+            // Black O-O and O-O-O rook checks
+            ("r3k2r/8/8/8/5K2/8/8/8 b kq - 0 1", CastlingMode::Standard),
+            ("r3k2r/8/8/8/3K4/8/8/8 b kq - 0 1", CastlingMode::Standard),
+            // Chess960 castling checks (overlapping king/rook + rook check + backrank)
+            ("8/8/8/5k2/8/8/8/R4KR1 w AG - 0 1", CastlingMode::Chess960),
+            ("8/8/8/3k4/8/8/8/1RK1R3 w BE - 0 1", CastlingMode::Chess960),
+            ("8/8/8/5k2/8/8/8/R5KR w AH - 0 1", CastlingMode::Chess960),
+        ];
+
+        let mut edge_tested = 0usize;
+        for (fen, mode) in edge_fens {
+            let pos: Chess = fen.parse::<Fen>().unwrap().into_position(mode).unwrap();
+            check_gives_check_dfs(&pos, 2, &mut edge_tested);
+        }
+        assert!(edge_tested > 500);
     }
 }

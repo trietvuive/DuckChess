@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use shakmaty::{Chess, EnPassantMode, Move, Position, Role, Square};
+use shakmaty::{Bitboard, CastlingSide, Chess, Color, Move, Position, Rank, Role, Square, attacks};
 
 /// Default transposition table size in megabytes.
 pub const DEFAULT_HASH_MB: usize = 64;
@@ -88,6 +88,9 @@ impl PackedMove {
     }
 
     /// Reconstruct a legal [`Move`] in `pos` from this compact encoding, if valid.
+    ///
+    /// Performs a zero-allocation bitboard pseudo-legal and king-safety check instead of
+    /// calling `pos.is_legal(&mv)` (which allocates a `MoveList` via `san_candidates`).
     #[must_use]
     pub fn to_move(self, pos: &Chess) -> Option<Move> {
         if self.is_none() {
@@ -95,11 +98,16 @@ impl PackedMove {
         }
         let from = Square::new(u32::from(self.0 & 0x3F));
         let to = Square::new(u32::from((self.0 >> 6) & 0x3F));
+        if from == to {
+            return None;
+        }
         let promo_bits = (self.0 >> 12) & 0x7;
 
+        let us = pos.turn();
+        let them = !us;
         let board = pos.board();
         let piece = board.piece_at(from)?;
-        if piece.color != pos.turn() {
+        if piece.color != us {
             return None;
         }
 
@@ -112,38 +120,167 @@ impl PackedMove {
             _ => return None,
         };
 
-        let mv = if piece.role == Role::King
+        let our_king = board.king_of(us)?;
+        let occ = board.occupied();
+
+        // Castling: encoded as king square -> own rook square with no promotion.
+        if piece.role == Role::King
             && promotion.is_none()
             && board
                 .piece_at(to)
-                .is_some_and(|p| p.color == piece.color && p.role == Role::Rook)
+                .is_some_and(|p| p.color == us && p.role == Role::Rook)
         {
-            Move::Castle {
+            let side = if from.file() < to.file() {
+                CastlingSide::KingSide
+            } else {
+                CastlingSide::QueenSide
+            };
+            let castles = pos.castles();
+            if castles.rook(us, side) != Some(to) {
+                return None;
+            }
+            if (castles.path(us, side) & occ).any() {
+                return None;
+            }
+            let king_to = side.king_to(us);
+            let rook_to = side.rook_to(us);
+            let occ_no_king = occ ^ Bitboard::from_square(from);
+            let king_path = attacks::between(from, king_to).with(from);
+            for sq in king_path {
+                if board.attacks_to(sq, them, occ_no_king).any() {
+                    return None;
+                }
+            }
+            let occ_after =
+                (occ_no_king ^ Bitboard::from_square(to)) | Bitboard::from_square(rook_to);
+            if board.attacks_to(king_to, them, occ_after).any() {
+                return None;
+            }
+            return Some(Move::Castle {
                 king: from,
                 rook: to,
-            }
-        } else if piece.role == Role::Pawn
+            });
+        }
+
+        // En passant: pawn moving diagonally onto the raw EP target square.
+        if piece.role == Role::Pawn
             && promotion.is_none()
             && from.file() != to.file()
-            && pos.ep_square(EnPassantMode::Legal) == Some(to)
+            && pos.maybe_ep_square() == Some(to)
         {
-            Move::EnPassant { from, to }
-        } else {
-            let capture = match board.piece_at(to) {
-                Some(target) if target.color == piece.color => return None,
-                Some(target) => Some(target.role),
-                None => None,
-            };
-            Move::Normal {
-                role: piece.role,
-                from,
-                capture,
-                to,
-                promotion,
+            if !attacks::pawn_attacks(us, from).contains(to) {
+                return None;
             }
+            let cap_sq = Square::from_coords(to.file(), from.rank());
+            let occ_after = (occ ^ Bitboard::from_square(from) ^ Bitboard::from_square(cap_sq))
+                | Bitboard::from_square(to);
+            if board
+                .attacks_to(our_king, them, occ_after)
+                .without(cap_sq)
+                .any()
+            {
+                return None;
+            }
+            return Some(Move::EnPassant { from, to });
+        }
+
+        // Normal move (quiet, capture, or promotion).
+        let capture = match board.piece_at(to) {
+            Some(target) if target.color == us => return None,
+            Some(target) if target.role == Role::King => return None,
+            Some(target) => Some(target.role),
+            None => None,
         };
 
-        pos.is_legal(&mv).then_some(mv)
+        // Pseudo-legal geometry and occupancy validation.
+        match piece.role {
+            Role::Pawn => {
+                let promo_rank = match us {
+                    Color::White => Rank::Eighth,
+                    Color::Black => Rank::First,
+                };
+                if (to.rank() == promo_rank) != promotion.is_some() {
+                    return None;
+                }
+                if capture.is_some() {
+                    if !attacks::pawn_attacks(us, from).contains(to) {
+                        return None;
+                    }
+                } else {
+                    let delta = i32::from(u8::from(to)) - i32::from(u8::from(from));
+                    match us {
+                        Color::White => {
+                            if delta == 8 {
+                                // Single push onto empty square.
+                            } else if delta == 16 && from.rank() == Rank::Second {
+                                let mid = Square::new(u32::from(from) + 8);
+                                if occ.contains(mid) {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                        Color::Black => {
+                            if delta == -8 {
+                                // Single push onto empty square.
+                            } else if delta == -16 && from.rank() == Rank::Seventh {
+                                let mid = Square::new(u32::from(from) - 8);
+                                if occ.contains(mid) {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            Role::Knight => {
+                if promotion.is_some() || !attacks::knight_attacks(from).contains(to) {
+                    return None;
+                }
+            }
+            Role::Bishop => {
+                if promotion.is_some() || !attacks::bishop_attacks(from, occ).contains(to) {
+                    return None;
+                }
+            }
+            Role::Rook => {
+                if promotion.is_some() || !attacks::rook_attacks(from, occ).contains(to) {
+                    return None;
+                }
+            }
+            Role::Queen => {
+                if promotion.is_some() || !attacks::queen_attacks(from, occ).contains(to) {
+                    return None;
+                }
+            }
+            Role::King => {
+                if promotion.is_some() || !attacks::king_attacks(from).contains(to) {
+                    return None;
+                }
+            }
+        }
+
+        // Legality: own king must not be left in check after the move.
+        let occ_after = (occ ^ Bitboard::from_square(from)) | Bitboard::from_square(to);
+        let king_sq = if piece.role == Role::King {
+            to
+        } else {
+            our_king
+        };
+        if board.attacks_to(king_sq, them, occ_after).without(to).any() {
+            return None;
+        }
+
+        Some(Move::Normal {
+            role: piece.role,
+            from,
+            capture,
+            to,
+            promotion,
+        })
     }
 }
 
@@ -412,5 +549,162 @@ impl TranspositionTable {
 impl Default for TranspositionTable {
     fn default() -> Self {
         Self::new(DEFAULT_HASH_MB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shakmaty::{CastlingMode, EnPassantMode, fen::Fen};
+
+    use super::*;
+
+    /// Reference implementation matching the original `PackedMove::to_move` using `pos.is_legal`.
+    fn reference_to_move(pm: PackedMove, pos: &Chess) -> Option<Move> {
+        if pm.is_none() {
+            return None;
+        }
+        let from = Square::new(u32::from(pm.raw() & 0x3F));
+        let to = Square::new(u32::from((pm.raw() >> 6) & 0x3F));
+        let promo_bits = (pm.raw() >> 12) & 0x7;
+
+        let board = pos.board();
+        let piece = board.piece_at(from)?;
+        if piece.color != pos.turn() {
+            return None;
+        }
+
+        let promotion = match promo_bits {
+            0 => None,
+            1 => Some(Role::Knight),
+            2 => Some(Role::Bishop),
+            3 => Some(Role::Rook),
+            4 => Some(Role::Queen),
+            _ => return None,
+        };
+
+        let mv = if piece.role == Role::King
+            && promotion.is_none()
+            && board
+                .piece_at(to)
+                .is_some_and(|p| p.color == piece.color && p.role == Role::Rook)
+        {
+            Move::Castle {
+                king: from,
+                rook: to,
+            }
+        } else if piece.role == Role::Pawn
+            && promotion.is_none()
+            && from.file() != to.file()
+            && pos.ep_square(EnPassantMode::Legal) == Some(to)
+        {
+            Move::EnPassant { from, to }
+        } else {
+            let capture = match board.piece_at(to) {
+                Some(target) if target.color == piece.color => return None,
+                Some(target) => Some(target.role),
+                None => None,
+            };
+            Move::Normal {
+                role: piece.role,
+                from,
+                capture,
+                to,
+                promotion,
+            }
+        };
+
+        pos.is_legal(&mv).then_some(mv)
+    }
+
+    fn verify_all_packed_moves(fen: &str, mode: CastlingMode) {
+        let pos: Chess = fen.parse::<Fen>().unwrap().into_position(mode).unwrap();
+
+        let legals = pos.legal_moves();
+        for mv in &legals {
+            let pm = PackedMove::from_move(mv);
+            assert_eq!(
+                pm.to_move(&pos).as_ref(),
+                Some(mv),
+                "legal move {mv:?} failed roundtrip on {fen}"
+            );
+        }
+
+        // Exhaustively check all 64 x 64 x 5 (plus invalid promo bits 5..=7) combinations.
+        let mut legal_found = 0usize;
+        for promo in 0u16..8 {
+            for from in 0u16..64 {
+                for to in 0u16..64 {
+                    let raw = from | (to << 6) | (promo << 12);
+                    let pm = PackedMove::from_raw(raw);
+                    let fast = pm.to_move(&pos);
+                    let expected = reference_to_move(pm, &pos);
+                    assert_eq!(
+                        fast, expected,
+                        "mismatch for raw={raw:#06x} (from={from}, to={to}, promo={promo}) on {fen}"
+                    );
+                    if fast.is_some() {
+                        legal_found += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            legal_found,
+            legals.len(),
+            "decoded legal move count mismatch on {fen}"
+        );
+    }
+
+    #[test]
+    fn fast_to_move_matches_shakmaty_exhaustively() {
+        let standard_fens = [
+            // Startpos
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            // Kiwipete (castling, captures, pins, promotions)
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            // Legal en passant + capture + castling
+            "r1bq1rk1/ppp1b1pp/2n1p3/3pPp2/3P4/2N2N2/PPP1BPPP/R1BQ1RK1 w - f6 0 8",
+            // Horizontal EP pin (f5xe6 illegal because white king on a5 exposed to black rook on h5)
+            "8/8/8/K1pP3r/8/8/8/7k w - c6 0 1",
+            // Reversed horizontal EP pin (black to move)
+            "7K/8/8/8/R3pP1k/8/8/8 b - f3 0 1",
+            // EP resolving pawn check (e5xf6 captures checking pawn on f5)
+            "7k/8/8/4Pp2/4K3/8/8/8 w - f6 0 1",
+            // EP interposing a bishop check on f6
+            "7k/6b1/8/4Pp2/3K4/8/8/8 w - f6 0 1",
+            // In single check (slider) with pinned defenders
+            "4r2k/8/8/8/8/4N3/3R4/4K3 w - - 0 1",
+            // Double check (only king moves legal)
+            "4r2k/8/8/8/6b1/8/8/4K3 w - - 0 1",
+            // Promotions (quiet, capture, pinned pawn)
+            "1n1r3k/2P5/8/8/8/8/8/2K5 w - - 0 1",
+            // Black promotions on first rank
+            "7k/8/8/8/8/8/4p1p1/K2N1R2 b - - 0 1",
+            // Castling blocked / through check / while in check
+            "r3k2r/8/8/8/8/2b5/8/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/8/8/4r3/8/R3K2R w KQkq - 0 1",
+            // Promotion and castling tactics (Perft position 5)
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        ];
+
+        for fen in standard_fens {
+            verify_all_packed_moves(fen, CastlingMode::Standard);
+        }
+
+        // Chess960 positions: overlapping king/rook destinations, pinned castling rook on backrank.
+        let chess960_fens = [
+            "rk2r2q/pppppppp/8/8/8/8/PPPPPPPP/RK2R2Q w AEae - 0 1",
+            "1rk1r3/8/8/8/8/8/8/1RK1R3 w BEbe - 0 1",
+            // Backrank enemy rook behind castling rook (O-O-O exposes king on c1 if rook moves!)
+            "6k1/8/8/8/8/8/8/rR3K1R w BH - 0 1",
+            // King starts on g1, rook on h1 (king_to == king in O-O)
+            "4k3/8/8/8/8/8/8/R5KR w AH - 0 1",
+            // King starts on f1, rook on g1 (king_to == rook, rook_to == king)
+            "4k3/8/8/8/8/8/8/R4KR1 w AG - 0 1",
+        ];
+
+        for fen in chess960_fens {
+            verify_all_packed_moves(fen, CastlingMode::Chess960);
+        }
     }
 }
