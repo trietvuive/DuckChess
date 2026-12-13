@@ -1515,6 +1515,7 @@ impl SearchWorker {
             }
 
             let moved_role = pos.moved_role(mv);
+            let captured_role = pos.captured_role(mv);
             self.move_stack[ply] = Some(prev_move_of(side, mv, moved_role));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
             self.double_exts[ply + 1] = self.double_exts[ply];
@@ -1536,9 +1537,9 @@ impl SearchWorker {
                     gives_check,
                 )
             } else {
-                // Logarithmic LMR for quiet non-checking moves.
-                let reduction =
-                    if depth >= 3 && moves_searched >= 2 && is_quiet && !in_check && !gives_check {
+                // Logarithmic LMR for quiet moves and non-promotion captures (excluding checks).
+                let reduction = if depth >= 3 && moves_searched >= 2 && !in_check && !gives_check {
+                    if is_quiet {
                         let mut r = LMR_TABLE[(depth as usize).min(63)][moves_searched.min(63)];
                         if !is_pv {
                             r += 1;
@@ -1555,9 +1556,28 @@ impl SearchWorker {
                             self.quiet_history_score(side, mv, moved_role, prev1, prev2, prev4);
                         r -= (total_hist / 6144).clamp(-2, 2);
                         r.clamp(0, depth - 2)
+                    } else if !is_pv && mv.is_capture() && !mv.is_promotion() {
+                        let cap_hist = captured_role.map_or(0, |victim| {
+                            self.capture_history
+                                .get_fast(side, moved_role, mv.to(), victim)
+                        });
+                        capture_lmr_reduction(
+                            depth,
+                            moves_searched,
+                            mv,
+                            is_pv,
+                            in_check,
+                            gives_check,
+                            improving,
+                            picked.is_bad_capture,
+                            cap_hist,
+                        )
                     } else {
                         0
-                    };
+                    }
+                } else {
+                    0
+                };
 
                 let reduced_depth = if reduction > 0 {
                     (depth - 1 - reduction).max(1)
@@ -1996,6 +2016,41 @@ impl SearchWorker {
 
         best_score
     }
+}
+
+/// Capture LMR reduction for non-PV, non-checking, non-promotion captures,
+/// scaled by `capture_history` (`[-16_384, 16_384]`) and clamped to
+/// `0..=(depth - 2)` so the reduced search depth `(depth - 1 - r)` is >= 1.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn capture_lmr_reduction(
+    depth: i32,
+    moves_searched: usize,
+    mv: FastMove,
+    is_pv: bool,
+    in_check: bool,
+    gives_check: bool,
+    improving: bool,
+    is_bad_capture: bool,
+    cap_hist: i32,
+) -> i32 {
+    if depth < 3
+        || moves_searched < 2
+        || is_pv
+        || in_check
+        || gives_check
+        || !mv.is_capture()
+        || mv.is_promotion()
+    {
+        return 0;
+    }
+    let base = LMR_TABLE[(depth as usize).min(63)][moves_searched.min(63)];
+    let mut r = base / 2 + i32::from(is_bad_capture);
+    if !improving {
+        r += 1;
+    }
+    r -= (cap_hist / 4096).clamp(-2, 2);
+    r.clamp(0, depth - 2)
 }
 
 #[inline]
@@ -2582,6 +2637,203 @@ mod tests {
             outcome.best_move,
             Some(FastMove::from_shakmaty(&poisoned_rxd5)),
             "ProbCut must not falsely prune into back-rank mate 1. Rxd5?? Re1#"
+        );
+    }
+
+    #[test]
+    fn capture_lmr_scales_with_history_and_guards_promotions_checks_and_bounds() {
+        let normal_cap = FastMove::capture(Square::E4, Square::D5);
+        let ep_cap = FastMove::en_passant(Square::E5, Square::D6);
+        let quiet_mv = FastMove::quiet(Square::G1, Square::F3);
+        let quiet_promo = FastMove::promotion(Square::A7, Square::A8, Role::Queen, false);
+        let cap_promo = FastMove::promotion(Square::A7, Square::B8, Role::Queen, true);
+
+        // High positive capture history keeps good captures unreduced (r == 0).
+        for (depth, moves) in [(3, 2), (6, 4), (10, 8), (14, 10)] {
+            assert_eq!(
+                capture_lmr_reduction(
+                    depth, moves, normal_cap, false, false, false, false, false, 8_192
+                ),
+                0,
+                "positive capture_history (+8192) should leave good capture unreduced at d={depth}, m={moves}"
+            );
+            assert_eq!(
+                capture_lmr_reduction(
+                    depth, moves, normal_cap, false, false, false, false, false, 16_384
+                ),
+                0,
+                "max capture_history (+16384) should leave good capture unreduced at d={depth}, m={moves}"
+            );
+        }
+
+        // Strongly negative capture history produces positive reduction (1..=3+ plies, clamped).
+        let neg_good =
+            capture_lmr_reduction(8, 4, normal_cap, false, false, false, false, false, -8_192);
+        assert!(
+            (2..=4).contains(&neg_good),
+            "expected negative cap_hist good capture reduction in 2..=4, got {neg_good}"
+        );
+        let neg_ep = capture_lmr_reduction(8, 4, ep_cap, false, false, false, false, false, -8_192);
+        assert_eq!(neg_ep, neg_good);
+
+        let neg_bad =
+            capture_lmr_reduction(8, 16, normal_cap, false, false, false, false, true, -8_192);
+        let pos_bad =
+            capture_lmr_reduction(8, 16, normal_cap, false, false, false, false, true, 8_192);
+        assert!(
+            neg_bad > pos_bad,
+            "negative cap_hist bad capture ({neg_bad}) must reduce more than positive ({pos_bad})"
+        );
+
+        // Bad captures reduce at least as much as good captures (strictly more below clamp).
+        let good_neutral =
+            capture_lmr_reduction(8, 12, normal_cap, false, false, false, true, false, 0);
+        let bad_neutral =
+            capture_lmr_reduction(8, 12, normal_cap, false, false, false, true, true, 0);
+        assert_eq!(bad_neutral, good_neutral + 1);
+
+        // Promotions, quiet moves, checks (in_check / gives_check), PV nodes, and low depth/moves
+        // are NEVER reduced even with worst-case negative capture history.
+        for mv in [quiet_mv, quiet_promo, cap_promo] {
+            assert_eq!(
+                capture_lmr_reduction(10, 12, mv, false, false, false, false, true, -16_384),
+                0,
+                "non-capture or promotion move must never be reduced by Capture LMR"
+            );
+        }
+        assert_eq!(
+            capture_lmr_reduction(10, 12, normal_cap, true, false, false, false, true, -16_384),
+            0,
+            "PV captures must not be reduced"
+        );
+        assert_eq!(
+            capture_lmr_reduction(10, 12, normal_cap, false, true, false, false, true, -16_384),
+            0,
+            "in_check captures must not be reduced"
+        );
+        assert_eq!(
+            capture_lmr_reduction(10, 12, normal_cap, false, false, true, false, true, -16_384),
+            0,
+            "checking captures must not be reduced"
+        );
+        for d in 0..3 {
+            assert_eq!(
+                capture_lmr_reduction(d, 10, normal_cap, false, false, false, false, true, -16_384),
+                0
+            );
+        }
+        for m in 0..2 {
+            assert_eq!(
+                capture_lmr_reduction(10, m, normal_cap, false, false, false, false, true, -16_384),
+                0
+            );
+        }
+
+        // Clamp invariant: reduced search depth `(depth - 1 - r)` is always >= 1.
+        for depth in 3..=20 {
+            for moves in 2..=40 {
+                for is_bad in [false, true] {
+                    for improving in [false, true] {
+                        for cap_hist in [-16_384, -8_192, 0, 8_192, 16_384] {
+                            let r = capture_lmr_reduction(
+                                depth, moves, normal_cap, false, false, false, improving, is_bad,
+                                cap_hist,
+                            );
+                            assert!(
+                                (0..=depth - 2).contains(&r),
+                                "r={r} out of 0..={} at d={depth}, m={moves}, bad={is_bad}, imp={improving}, ch={cap_hist}",
+                                depth - 2
+                            );
+                            assert!(depth - 1 - r >= 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_lmr_preserves_tactical_accuracy_even_with_negative_capture_history() {
+        use shakmaty::{CastlingMode, fen::Fen, uci::UciMove};
+
+        // Tactical position where White's winning move is a non-checking capture (Nxf7 -> forks Q/R)
+        // in the Fried Liver attack (`g5f7`). Even when `capture_history` for `Nxf7` is saturated
+        // strongly negative, Capture LMR's full-depth re-search on fail-high must preserve accuracy.
+        let pos: Chess = "r1bqk2r/ppp2ppp/2n5/3np1N1/2B5/8/PPPP1PPP/RNBQK2R w KQkq - 0 6"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let mut fast_pos = FastPos::from_chess(&pos);
+        let root_hash = fast_pos.hash();
+        let g5f7 =
+            FastMove::from_shakmaty(&"g5f7".parse::<UciMove>().unwrap().to_move(&pos).unwrap());
+
+        let tt = Arc::new(TranspositionTable::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let nodes = Arc::new(AtomicU64::new(0));
+        let mut w = SearchWorker::new(
+            tt,
+            Evaluator::new(),
+            &pos,
+            &[],
+            root_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            nodes,
+        );
+
+        // Saturate capture_history negatively for Knight taking Pawn on f7.
+        for _ in 0..50 {
+            w.capture_history.update_fast(
+                Color::White,
+                Role::Knight,
+                Square::F7,
+                Role::Pawn,
+                -2_500,
+            );
+        }
+        assert!(
+            w.capture_history
+                .get_fast(Color::White, Role::Knight, Square::F7, Role::Pawn)
+                < -10_000
+        );
+
+        let mut root_moves = FastMoveList::new();
+        fast_pos.generate_legal_moves(&mut root_moves);
+        let mut outcome = None;
+        for depth in 1..=7 {
+            let preferred = outcome.as_ref().and_then(|o: &RootOutcome| o.best_move);
+            outcome = Some(w.search_root(
+                &mut fast_pos,
+                root_moves.as_slice(),
+                &[],
+                depth,
+                Window {
+                    alpha: -INFINITY,
+                    beta: INFINITY,
+                },
+                preferred,
+            ));
+        }
+        let final_out = outcome.expect("search_root outcome");
+        assert_eq!(
+            final_out.best_move,
+            Some(g5f7),
+            "Capture LMR with negative cap_hist must still find tactical Nxf7"
+        );
+        assert!(
+            final_out.score > 100,
+            "expected winning score for Nxf7, got {}",
+            final_out.score
         );
     }
 }
