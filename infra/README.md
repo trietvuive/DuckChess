@@ -160,8 +160,9 @@ gh variable set AWS_ARTIFACTS_BUCKET --repo trietvuive/DuckChess --body $vars.AW
 ### Ephemeral GPU NNUE Training (`.github/workflows/aws-train.yml`)
 
 - GitHub → **Actions** → **AWS NNUE Train** → **Run workflow**.
-- Choose `ref`, `superbatches`, `s3_dataset_key`, `instance_type` (`g5.xlarge`), `use_spot` (`true` with On-Demand fallback), and `max_hours` (`6`).
-- Launches from `duckchess-train-worker`, caches datasets in `s3://<bucket>/datasets/`, uploads trained `net.bin` to `s3://<bucket>/models/<run-id>/` and as a GitHub Actions artifact, and always terminates the GPU instance on completion or failure.
+- Choose `ref`, `superbatches`, `s3_dataset_key`, `instance_type` (`g5.xlarge`), `use_spot` (`true` with On-Demand fallback), and `max_hours` (`5`).
+- Launches from `duckchess-train-worker`, caches datasets in `s3://<bucket>/datasets/`, uploads intermediate checkpoints to `s3://<bucket>/checkpoints/<run-id>/` (auto-expired after 60 days), uploads trained `net.bin` to `s3://<bucket>/models/<run-id>/` and as a GitHub Actions artifact, and always terminates the GPU instance on completion or failure.
+- **Note**: New AWS accounts often default to `0` vCPUs for GPU instances—ensure your `us-east-1` Service Quotas for **Running On-Demand G and VT instances** (`L-DB2E81BA`) and **All G and VT Spot Instance Requests** (`L-3819A6DF`) are at least `4` vCPUs before launching `g5.xlarge`.
 
 ---
 
