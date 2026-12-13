@@ -1,0 +1,30 @@
+# Copy this file to terraform.tfvars (do NOT commit terraform.tfvars if it contains personal info)
+# and adjust values as needed before running `terraform apply`.
+
+aws_region = "us-east-1"
+
+# Set to false if your AWS account ALREADY has an IAM OIDC identity provider for
+# https://token.actions.githubusercontent.com (prevents EntityAlreadyExists errors).
+create_oidc_provider = true
+
+# Email for AWS Budgets cost guardrails (alerts at 50%, 80%, 100% actual + 100% forecasted).
+# Leave empty ("") to disable budget creation.
+budget_alert_email = "you@example.com"
+
+# Account-wide monthly AWS budget limit in USD.
+# Default "1500" covers ~$800/mo existing spend + up to $700/mo DuckChess headroom,
+# keeping total spend safely inside $15k credits over 7.5 months ($2,000/mo ceiling).
+monthly_budget_usd = "1500"
+
+# 24/7 Lichess bot instance size:
+#   c7a.xlarge  = 4 dedicated AMD Zen 4 vCPUs,  8 GiB RAM (~$148/mo on-demand) [default]
+#   c7a.2xlarge = 8 dedicated AMD Zen 4 vCPUs, 16 GiB RAM (~$296/mo on-demand)
+bot_instance_type = "c7a.xlarge"
+
+# Ephemeral worker defaults (also overridable per GitHub Actions workflow dispatch):
+sprt_instance_type  = "c7a.16xlarge" # 64 Zen 4 vCPUs (~$0.90-$1.30/hr Spot, ~$3.28/hr On-Demand)
+train_instance_type = "g5.xlarge"    # NVIDIA A10G 24 GiB VRAM (~$0.35-$0.50/hr Spot, ~$1.01/hr On-Demand)
+
+# Optional custom VPC / Subnet (leave commented out to use the default VPC with multi-AZ placement):
+# vpc_id    = "vpc-0123456789abcdef0"
+# subnet_id = "subnet-0123456789abcdef0"
