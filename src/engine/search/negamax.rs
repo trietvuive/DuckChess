@@ -421,6 +421,15 @@ impl SearchWorker {
     }
 
     #[inline]
+    fn prev_move(&self, ply: usize, back: usize) -> Option<PrevMove> {
+        if ply >= back {
+            self.move_stack[ply - back]
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn quiet_history_score(
         &self,
         side: Color,
@@ -428,13 +437,16 @@ impl SearchWorker {
         moved_role: Role,
         prev1: Option<PrevMove>,
         prev2: Option<PrevMove>,
+        prev4: Option<PrevMove>,
     ) -> i32 {
         self.history.get_fast(side, mv)
             + self.cont_history.get_fast(side, prev1, moved_role, mv.to())
             + self.cont_history.get_fast(side, prev2, moved_role, mv.to())
+            + self.cont_history.get_fast(side, prev4, moved_role, mv.to())
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn update_quiet_history(
         &mut self,
         side: Color,
@@ -442,6 +454,7 @@ impl SearchWorker {
         moved_role: Role,
         prev1: Option<PrevMove>,
         prev2: Option<PrevMove>,
+        prev4: Option<PrevMove>,
         delta: i32,
     ) {
         self.history.update_fast(side, mv, delta);
@@ -449,6 +462,8 @@ impl SearchWorker {
             .update_fast(side, prev1, moved_role, mv.to(), delta);
         self.cont_history
             .update_fast(side, prev2, moved_role, mv.to(), delta);
+        self.cont_history
+            .update_fast(side, prev4, moved_role, mv.to(), delta);
     }
 
     /// Flush any uncounted local nodes into the shared atomic counter.
@@ -639,6 +654,7 @@ impl SearchWorker {
             PackedMove::NONE,
             &self.history,
             &self.cont_history,
+            None,
             None,
             None,
             &self.capture_history,
@@ -1147,16 +1163,10 @@ impl SearchWorker {
 
         let alpha0 = alpha;
         let side = pos.turn();
-        let prev1 = if ply >= 1 {
-            self.move_stack[ply - 1]
-        } else {
-            None
-        };
-        let prev2 = if ply >= 2 {
-            self.move_stack[ply - 2]
-        } else {
-            None
-        };
+        let prev1 = self.prev_move(ply, 1);
+        let prev2 = self.prev_move(ply, 2);
+        let prev4 = self.prev_move(ply, 4);
+        debug_assert!(prev4.is_none_or(|(c, _, _)| c == side));
         let countermove = prev1.map_or(PackedMove::NONE, |(c, r, sq)| {
             self.countermoves.get(c, r, sq)
         });
@@ -1276,7 +1286,7 @@ impl SearchWorker {
                     let bonus = history_bonus(depth);
                     if is_quiet {
                         self.killers.add(packed, ply);
-                        self.update_quiet_history(side, mv, moved_role, prev1, prev2, bonus);
+                        self.update_quiet_history(side, mv, moved_role, prev1, prev2, prev4, bonus);
                         if let Some((pc, pr, psq)) = prev1 {
                             self.countermoves.set(pc, pr, psq, packed);
                         }
@@ -1332,6 +1342,7 @@ impl SearchWorker {
             &self.cont_history,
             prev1,
             prev2,
+            prev4,
             &self.capture_history,
         ) {
             let mv = picked.mv;
@@ -1426,7 +1437,7 @@ impl SearchWorker {
                             r -= 1;
                         }
                         let total_hist =
-                            self.quiet_history_score(side, mv, moved_role, prev1, prev2);
+                            self.quiet_history_score(side, mv, moved_role, prev1, prev2, prev4);
                         r -= (total_hist / 6144).clamp(-2, 2);
                         r.clamp(0, depth - 2)
                     } else {
@@ -1511,7 +1522,7 @@ impl SearchWorker {
                     let bonus = history_bonus(depth);
                     if is_quiet {
                         self.killers.add(packed, ply);
-                        self.update_quiet_history(side, mv, moved_role, prev1, prev2, bonus);
+                        self.update_quiet_history(side, mv, moved_role, prev1, prev2, prev4, bonus);
                         if let Some((pc, pr, psq)) = prev1 {
                             self.countermoves.set(pc, pr, psq, packed);
                         }
@@ -1524,6 +1535,7 @@ impl SearchWorker {
                                 pos.moved_role(tt_mv),
                                 prev1,
                                 prev2,
+                                prev4,
                                 -bonus,
                             );
                         }
@@ -1535,6 +1547,7 @@ impl SearchWorker {
                                 pos.moved_role(prev_mv),
                                 prev1,
                                 prev2,
+                                prev4,
                                 -bonus,
                             );
                         }
@@ -2083,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn cont_history_tracks_1ply_2ply_and_resets_across_null_move() {
+    fn cont_history_tracks_1ply_2ply_4ply_and_resets_across_null_move() {
         let root = Chess::default();
         let root_hash = position_hash(&root);
         let tt = Arc::new(TranspositionTable::new(1));
@@ -2114,28 +2127,73 @@ mod tests {
 
         let prev1 = Some((Color::Black, Role::Pawn, Square::E5));
         let prev2 = Some((Color::White, Role::Pawn, Square::E4));
+        let prev4 = Some((Color::White, Role::Bishop, Square::C4));
 
-        w.update_quiet_history(Color::White, g1f3, Role::Knight, prev1, prev2, 1_000);
-        // Main + 1-ply + 2-ply = 3 * 1000.
+        w.update_quiet_history(Color::White, g1f3, Role::Knight, prev1, prev2, prev4, 1_000);
+        // Main + 1-ply + 2-ply + 4-ply = 4 * 1000.
         assert_eq!(
-            w.quiet_history_score(Color::White, g1f3, Role::Knight, prev1, prev2),
+            w.quiet_history_score(Color::White, g1f3, Role::Knight, prev1, prev2, prev4),
+            4_000
+        );
+        // After a null move at ply - 1, prev1 is None -> main + 2-ply + 4-ply remain.
+        assert_eq!(
+            w.quiet_history_score(Color::White, g1f3, Role::Knight, None, prev2, prev4),
             3_000
         );
-        // After a null move at ply - 1, prev1 is None -> only main + 2-ply remain.
+        // After a null move at ply - 4 (or ply < 4), prev4 is None -> main + 1-ply + 2-ply remain.
         assert_eq!(
-            w.quiet_history_score(Color::White, g1f3, Role::Knight, None, prev2),
-            2_000
+            w.quiet_history_score(Color::White, g1f3, Role::Knight, prev1, prev2, None),
+            3_000
         );
-        // At root (prev1 = None, prev2 = None) -> only main history remains.
+        // At root (all prev = None) -> only main history remains.
         assert_eq!(
-            w.quiet_history_score(Color::White, g1f3, Role::Knight, None, None),
+            w.quiet_history_score(Color::White, g1f3, Role::Knight, None, None, None),
             1_000
         );
         // Unrelated move remains 0.
         assert_eq!(
-            w.quiet_history_score(Color::White, e2e4, Role::Pawn, prev1, prev2),
+            w.quiet_history_score(Color::White, e2e4, Role::Pawn, prev1, prev2, prev4),
             0
         );
+        // Malus updates all 4 tables symmetrically back toward 0.
+        w.update_quiet_history(
+            Color::White,
+            g1f3,
+            Role::Knight,
+            prev1,
+            prev2,
+            prev4,
+            -1_000,
+        );
+        assert!(
+            w.quiet_history_score(Color::White, g1f3, Role::Knight, prev1, prev2, prev4) < 0,
+            "gravity malus after equal positive bonus should reduce below 0"
+        );
+
+        // Verify `prev_move` safety for ply < 4 and null-move interruption on `move_stack`.
+        w.move_stack[0] = prev4;
+        w.move_stack[1] = Some((Color::Black, Role::Knight, Square::C6));
+        w.move_stack[2] = prev2;
+        w.move_stack[3] = prev1;
+
+        for ply in 0..4 {
+            assert_eq!(w.prev_move(ply, 4), None, "ply {ply} < 4 must return None");
+        }
+        assert_eq!(w.prev_move(4, 1), prev1);
+        assert_eq!(w.prev_move(4, 2), prev2);
+        assert_eq!(w.prev_move(4, 4), prev4);
+
+        // Null move recorded at ply 0 interrupts 4-ply lookup at ply 4 without affecting 1/2-ply.
+        w.move_stack[0] = None;
+        assert_eq!(w.prev_move(4, 4), None);
+        assert_eq!(w.prev_move(4, 2), prev2);
+        assert_eq!(w.prev_move(4, 1), prev1);
+
+        // Null move at ply 2 interrupts 2-ply at ply 4 while 4-ply from ply 0 (if restored) stays valid.
+        w.move_stack[0] = prev4;
+        w.move_stack[2] = None;
+        assert_eq!(w.prev_move(4, 2), None);
+        assert_eq!(w.prev_move(4, 4), prev4);
     }
 
     fn check_gives_check_dfs(pos: &Chess, depth: u32, tested: &mut usize) {

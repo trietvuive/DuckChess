@@ -8,7 +8,7 @@
 //!    without generating quiet moves.
 //! 3. `GenQuiets` -> `Quiets`: only reached if no capture/killer/countermove caused a
 //!    beta cutoff; generates quiets + underpromotions (reusing the cached `pinned`
-//!    bitboard), skips duplicates, scores with quiet history + 1-ply/2-ply
+//!    bitboard), skips duplicates, scores with quiet history + 1-ply/2-ply/4-ply
 //!    continuation history.
 //! 4. `BadCaptures`: yield deferred `SEE < 0` captures in descending capture-score order.
 //!
@@ -198,11 +198,13 @@ impl MovePicker {
         cont_history: &ContHistory,
         prev1: Option<PrevMove>,
         prev2: Option<PrevMove>,
+        prev4: Option<PrevMove>,
     ) {
         pos.generate_legal_quiets_and_underpromos_with_pinned(self.pinned, &mut buf.moves);
         let color = pos.turn();
         let sub1 = cont_history.subtable(color, prev1);
         let sub2 = cont_history.subtable(color, prev2);
+        let sub4 = cont_history.subtable(color, prev4);
         let raw_len = buf.moves.len().min(MAX_MOVES);
         let tt = self.tt_move;
         let excluded = self.excluded;
@@ -228,7 +230,8 @@ impl MovePicker {
                 let to = mv.to() as usize;
                 let c1 = sub1.map_or(0, |t| i32::from(t[r][to]));
                 let c2 = sub2.map_or(0, |t| i32::from(t[r][to]));
-                history.get_fast(color, mv) + c1 + c2
+                let c4 = sub4.map_or(0, |t| i32::from(t[r][to]));
+                history.get_fast(color, mv) + c1 + c2 + c4
             };
             write += 1;
         }
@@ -246,12 +249,14 @@ impl MovePicker {
         cont_history: &ContHistory,
         prev1: Option<PrevMove>,
         prev2: Option<PrevMove>,
+        prev4: Option<PrevMove>,
         capture_history: &CaptureHistory,
     ) {
         pos.generate_legal_moves(&mut buf.moves);
         let color = pos.turn();
         let sub1 = cont_history.subtable(color, prev1);
         let sub2 = cont_history.subtable(color, prev2);
+        let sub4 = cont_history.subtable(color, prev4);
         let raw_len = buf.moves.len().min(MAX_MOVES);
         let mv_slice = buf.moves.as_mut_slice();
         let mut write = 0usize;
@@ -296,7 +301,8 @@ impl MovePicker {
                 let to = mv.to() as usize;
                 let c1 = sub1.map_or(0, |t| i32::from(t[r][to]));
                 let c2 = sub2.map_or(0, |t| i32::from(t[r][to]));
-                history.get_fast(color, mv) + c1 + c2
+                let c4 = sub4.map_or(0, |t| i32::from(t[r][to]));
+                history.get_fast(color, mv) + c1 + c2 + c4
             };
             write += 1;
         }
@@ -316,6 +322,7 @@ impl MovePicker {
         cont_history: &ContHistory,
         prev1: Option<PrevMove>,
         prev2: Option<PrevMove>,
+        prev4: Option<PrevMove>,
         capture_history: &CaptureHistory,
     ) -> Option<PickedMove> {
         loop {
@@ -395,7 +402,7 @@ impl MovePicker {
                     }
                 }
                 Stage::GenQuiets => {
-                    self.gen_quiets(pos, buf, history, cont_history, prev1, prev2);
+                    self.gen_quiets(pos, buf, history, cont_history, prev1, prev2, prev4);
                 }
                 Stage::Quiets => {
                     let count = buf.moves.len().min(MAX_MOVES);
@@ -431,6 +438,7 @@ impl MovePicker {
                         cont_history,
                         prev1,
                         prev2,
+                        prev4,
                         capture_history,
                     );
                 }
@@ -479,7 +487,7 @@ mod tests {
         let mut buf = PlyMoveBuf::new();
         let mut picker = MovePicker::new(tt_move, excluded, killers, countermove, pos.is_check());
         let mut out = Vec::new();
-        while let Some(pm) = picker.next(pos, &mut buf, &hist, &cont, None, None, &cap_hist) {
+        while let Some(pm) = picker.next(pos, &mut buf, &hist, &cont, None, None, None, &cap_hist) {
             out.push(pm);
         }
         out
@@ -656,5 +664,78 @@ mod tests {
             assert!(p.mv.is_capture());
             assert!(!see_ge_fast(&fp, p.mv, 0));
         }
+    }
+
+    #[test]
+    fn movepicker_orders_quiets_and_evasions_using_4ply_cont_history() {
+        use shakmaty::{Color, Square};
+
+        // Normal node: boost a quiet move exclusively via `prev4`.
+        let start = FastPos::from_chess(&Chess::default());
+        let hist = HistoryTable::new();
+        let mut cont = ContHistory::new();
+        let cap_hist = CaptureHistory::new();
+        let prev4 = Some((Color::White, Role::Bishop, Square::C4));
+        let boosted = FastMove::quiet(Square::G1, Square::F3);
+        cont.update_fast(Color::White, prev4, Role::Knight, Square::F3, 2_000);
+
+        let mut buf = PlyMoveBuf::new();
+        let mut picker = MovePicker::new(
+            None,
+            PackedMove::NONE,
+            [PackedMove::NONE; 2],
+            PackedMove::NONE,
+            false,
+        );
+        let first_with_prev4 = picker
+            .next(&start, &mut buf, &hist, &cont, None, None, prev4, &cap_hist)
+            .unwrap()
+            .mv;
+        assert_eq!(
+            first_with_prev4, boosted,
+            "4-ply continuation history should promote Nf3 to first quiet"
+        );
+
+        // When prev4 is None (ply < 4 or null move at ply - 4), all quiets have score 0
+        // and the boosted entry is not read.
+        let mut picker_none = MovePicker::new(
+            None,
+            PackedMove::NONE,
+            [PackedMove::NONE; 2],
+            PackedMove::NONE,
+            false,
+        );
+        let mut picked_none = Vec::new();
+        while let Some(pm) =
+            picker_none.next(&start, &mut buf, &hist, &cont, None, None, None, &cap_hist)
+        {
+            picked_none.push(pm.mv);
+        }
+        assert_eq!(picked_none.len(), 20);
+        assert_ne!(picked_none[0], boosted);
+
+        // In-check evasion node: boost a quiet king evasion exclusively via `prev4`.
+        let check_chess = parse_fen("4r2k/8/8/8/8/8/8/4K3 w - - 0 1", CastlingMode::Standard);
+        let check_pos = FastPos::from_chess(&check_chess);
+        let kf1 = FastMove::quiet(Square::E1, Square::F1);
+        cont.update_fast(Color::White, prev4, Role::King, Square::F1, 2_000);
+
+        let mut evasion_picker = MovePicker::new(
+            None,
+            PackedMove::NONE,
+            [PackedMove::NONE; 2],
+            PackedMove::NONE,
+            true,
+        );
+        let first_evasion = evasion_picker
+            .next(
+                &check_pos, &mut buf, &hist, &cont, None, None, prev4, &cap_hist,
+            )
+            .unwrap()
+            .mv;
+        assert_eq!(
+            first_evasion, kf1,
+            "4-ply continuation history should order quiet check evasions"
+        );
     }
 }

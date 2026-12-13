@@ -1,5 +1,5 @@
 //! Move ordering: TT move, SEE-partitioned captures with capture history, promotions,
-//! compact killer moves, countermoves, gravity quiet history, and 1-ply/2-ply
+//! compact killer moves, countermoves, gravity quiet history, and 1-ply/2-ply/4-ply
 //! continuation history.
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub(super) const GOOD_CAPTURE_BASE: i32 = 200_000;
 pub(super) const KILLER_PRIMARY_SCORE: i32 = 90_000;
 pub(super) const KILLER_SECONDARY_SCORE: i32 = 80_000;
 pub(super) const COUNTERMOVE_SCORE: i32 = 70_000;
-pub(super) const QUIET_UNDERPROMO_BASE: i32 = 50_000;
+pub(super) const QUIET_UNDERPROMO_BASE: i32 = 66_000;
 pub(super) const BAD_CAPTURE_BASE: i32 = -100_000;
 const MAX_HISTORY: i32 = 16_384;
 const MAX_HISTORY_BONUS: i32 = 2_500;
@@ -230,12 +230,13 @@ impl HistoryTable {
     }
 }
 
-/// Heap-allocated 1-ply & 2-ply continuation history table (`~1.125 MiB`).
+/// Heap-allocated 1-ply, 2-ply & 4-ply continuation history table (`~1.125 MiB`).
 ///
 /// Indexed by `(cur_color, prev_color, prev_role, prev_to, cur_role, cur_to)` so
-/// 1-ply (`prev_color == !cur_color`) and 2-ply (`prev_color == cur_color`)
-/// occupy completely disjoint quadrants for both White and Black, while each
-/// `(cur_color, prev)` lookup yields a compact 768-byte `[[i16; 64]; 6]` slice.
+/// 1-ply (`prev_color == !cur_color`) and even-ply (`prev_color == cur_color`, shared
+/// by 2-ply and 4-ply at zero extra memory) occupy completely disjoint quadrants for
+/// both White and Black, while each `(cur_color, prev)` lookup yields a compact
+/// 768-byte `[[i16; 64]; 6]` slice.
 pub(super) struct ContHistory {
     table: Box<[PieceToHistory]>,
 }
@@ -467,11 +468,13 @@ pub(super) fn score_moves(
     cont_history: &ContHistory,
     prev1: Option<PrevMove>,
     prev2: Option<PrevMove>,
+    prev4: Option<PrevMove>,
     capture_history: &CaptureHistory,
 ) {
     let color = pos.turn();
     let sub1 = cont_history.subtable(color, prev1);
     let sub2 = cont_history.subtable(color, prev2);
+    let sub4 = cont_history.subtable(color, prev4);
     let count = legals.len().min(MAX_MOVES);
     for i in 0..count {
         let mv = &legals[i];
@@ -506,7 +509,8 @@ pub(super) fn score_moves(
             let to = mv.to() as usize;
             let c1 = sub1.map_or(0, |t| i32::from(t[r][to]));
             let c2 = sub2.map_or(0, |t| i32::from(t[r][to]));
-            history.get(color, mv) + c1 + c2
+            let c4 = sub4.map_or(0, |t| i32::from(t[r][to]));
+            history.get(color, mv) + c1 + c2 + c4
         };
     }
 }
@@ -579,11 +583,13 @@ pub(super) fn score_moves_fast(
     cont_history: &ContHistory,
     prev1: Option<PrevMove>,
     prev2: Option<PrevMove>,
+    prev4: Option<PrevMove>,
     capture_history: &CaptureHistory,
 ) {
     let color = pos.turn();
     let sub1 = cont_history.subtable(color, prev1);
     let sub2 = cont_history.subtable(color, prev2);
+    let sub4 = cont_history.subtable(color, prev4);
     let count = legals.len().min(MAX_MOVES);
     for i in 0..count {
         let mv = legals[i];
@@ -620,7 +626,8 @@ pub(super) fn score_moves_fast(
             let to = mv.to() as usize;
             let c1 = sub1.map_or(0, |t| i32::from(t[r][to]));
             let c2 = sub2.map_or(0, |t| i32::from(t[r][to]));
-            history.get_fast(color, mv) + c1 + c2
+            let c4 = sub4.map_or(0, |t| i32::from(t[r][to]));
+            history.get_fast(color, mv) + c1 + c2 + c4
         };
     }
 }
@@ -793,16 +800,19 @@ mod tests {
 
         let prev1 = Some((Color::Black, Role::Pawn, Square::E5));
         let prev2 = Some((Color::White, Role::Knight, Square::F3));
+        let prev4 = Some((Color::White, Role::Bishop, Square::C4));
 
-        // Saturate e2e4 positively and d2d4 negatively across all three tables.
+        // Saturate e2e4 positively and d2d4 negatively across all four tables.
         for _ in 0..200 {
             hist.update(Color::White, &e2e4, MAX_HISTORY_BONUS);
             cont.update(Color::White, prev1, &e2e4, MAX_HISTORY_BONUS);
             cont.update(Color::White, prev2, &e2e4, MAX_HISTORY_BONUS);
+            cont.update(Color::White, prev4, &e2e4, MAX_HISTORY_BONUS);
 
             hist.update(Color::White, &d2d4, -MAX_HISTORY_BONUS);
             cont.update(Color::White, prev1, &d2d4, -MAX_HISTORY_BONUS);
             cont.update(Color::White, prev2, &d2d4, -MAX_HISTORY_BONUS);
+            cont.update(Color::White, prev4, &d2d4, -MAX_HISTORY_BONUS);
         }
 
         let mut scores = [0i32; MAX_MOVES];
@@ -811,21 +821,24 @@ mod tests {
             &legals,
             &mut scores,
             PackedMove::NONE,
-            2,
+            4,
             &killers,
             PackedMove::NONE,
             &hist,
             &cont,
             prev1,
             prev2,
+            prev4,
             &cap_hist,
         );
 
         let e4_idx = legals.iter().position(|m| m == &e2e4).unwrap();
         let d4_idx = legals.iter().position(|m| m == &d2d4).unwrap();
 
-        assert!(scores[e4_idx] > 45_000 && scores[e4_idx] < QUIET_UNDERPROMO_BASE);
-        assert!(scores[d4_idx] < -45_000 && scores[d4_idx] > BAD_CAPTURE_BASE + 15_000);
+        assert!(scores[e4_idx] > 60_000 && scores[e4_idx] < QUIET_UNDERPROMO_BASE);
+        assert!(scores[d4_idx] < -60_000 && scores[d4_idx] > BAD_CAPTURE_BASE + 15_000);
+        // Underpromo tier must stay strictly below countermove tier.
+        assert!(QUIET_UNDERPROMO_BASE + piece_value(Role::Rook) < COUNTERMOVE_SCORE);
     }
 
     #[test]
