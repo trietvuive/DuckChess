@@ -83,6 +83,14 @@ pub(super) struct SearchContext<'a> {
     pub(super) global_nodes: Arc<AtomicU64>,
 }
 
+/// Number of `(from, to)` slots for per-root-move node tracking (`64 * 64`).
+const ROOT_MOVE_NODE_SLOTS: usize = 64 * 64;
+
+#[inline]
+const fn root_move_index(mv: FastMove) -> usize {
+    ((mv.from() as usize) << 6) | (mv.to() as usize)
+}
+
 /// Per-thread mutable search state persisted across moves and reused on each search.
 pub(super) struct SearchWorker {
     pub(super) tt: Arc<TranspositionTable>,
@@ -97,6 +105,7 @@ pub(super) struct SearchWorker {
     pub(super) corr_hist: Box<CorrectionHistory>,
     pub(super) move_bufs: Box<[PlyMoveBuf]>,
     pub(super) pv: PvTable,
+    pub(super) root_move_nodes: Box<[u64; ROOT_MOVE_NODE_SLOTS]>,
     pub(super) eval_stack: [i32; MAX_PLY + 2],
     pub(super) move_stack: [Option<PrevMove>; MAX_PLY + 2],
     pub(super) excluded_moves: [PackedMove; MAX_PLY + 2],
@@ -166,6 +175,7 @@ impl SearchWorker {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             pv: PvTable::new(),
+            root_move_nodes: Box::new([0; ROOT_MOVE_NODE_SLOTS]),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
             excluded_moves: [PackedMove::NONE; MAX_PLY + 2],
@@ -206,6 +216,7 @@ impl SearchWorker {
         self.countermoves.clear();
         self.killers.clear();
         self.pv.clear();
+        self.root_move_nodes.fill(0);
         self.tables_warm = false;
     }
 
@@ -238,6 +249,9 @@ impl SearchWorker {
 
         self.killers.clear();
         self.pv.clear();
+        if self.is_main {
+            self.root_move_nodes.fill(0);
+        }
         self.eval_stack.fill(EVAL_NONE);
         self.move_stack.fill(None);
         self.excluded_moves.fill(PackedMove::NONE);
@@ -329,6 +343,7 @@ impl SearchWorker {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             pv: PvTable::new(),
+            root_move_nodes: Box::new([0; ROOT_MOVE_NODE_SLOTS]),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
             excluded_moves: [PackedMove::NONE; MAX_PLY + 2],
@@ -449,6 +464,13 @@ impl SearchWorker {
     #[must_use]
     pub(super) fn total_nodes(&self) -> u64 {
         self.global_nodes.load(Ordering::Relaxed) + (self.local_nodes - self.flushed_nodes)
+    }
+
+    /// Cumulative nodes searched by this worker under root move `mv` during the current search.
+    #[inline]
+    #[must_use]
+    pub(super) fn root_move_nodes(&self, mv: FastMove) -> u64 {
+        self.root_move_nodes[root_move_index(mv)]
     }
 
     /// Elapsed time against the active search clock.
@@ -652,6 +674,7 @@ impl SearchWorker {
             self.tt.prefetch(child_hash);
             self.hash_stack.push(child_hash);
 
+            let nodes_before = self.local_nodes;
             let score = if i == 0 {
                 -self.negamax(pos, depth - 1, -beta, -alpha, 1, true, true, gives_check)
             } else {
@@ -695,6 +718,10 @@ impl SearchWorker {
                 }
                 s
             };
+            if self.is_main && excluded.is_empty() {
+                self.root_move_nodes[root_move_index(mv)] +=
+                    self.local_nodes.saturating_sub(nodes_before);
+            }
 
             pos.unmake_move(mv);
             self.pop_nnue();

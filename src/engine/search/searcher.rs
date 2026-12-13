@@ -1193,7 +1193,7 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
 
         // Time management: while pondering (`clock_elapsed()` is `None`), keep deepening.
         // Once the active clock is running, stop immediately on emergency low clock or hard
-        // limit, and scale soft limit by best-move stability/instability (never past hard limit).
+        // limit, and scale soft limit by Node TM and move/score stability (never past hard limit).
         if let Some(budget) = time_budget
             && let Some(clock_elapsed) = worker.clock_elapsed()
         {
@@ -1201,25 +1201,21 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
                 break;
             }
 
-            let effective_soft = if limits.movetime.is_some() {
-                budget.soft
+            let (best_move_nodes, tm_total_nodes) = if num_pvs == 1 {
+                (worker.root_move_nodes(top_move), worker.local_nodes)
             } else {
-                let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
-                if best_move_changed && score_drop {
-                    Duration::from_millis((soft_ms.saturating_mul(180)) / 100)
-                } else if best_move_changed || score_drop {
-                    Duration::from_millis((soft_ms.saturating_mul(140)) / 100)
-                } else if stable_iters >= 6 && depth >= 5 {
-                    Duration::from_millis(((soft_ms.saturating_mul(75)) / 100).max(1))
-                } else if stable_iters >= 4 && depth >= 5 {
-                    Duration::from_millis(((soft_ms.saturating_mul(82)) / 100).max(1))
-                } else if stable_iters >= 2 && depth >= 5 {
-                    Duration::from_millis(((soft_ms.saturating_mul(90)) / 100).max(1))
-                } else {
-                    budget.soft
-                }
-                .min(budget.hard)
+                (0, 0)
             };
+            let effective_soft = compute_effective_soft_limit(
+                budget,
+                limits.movetime.is_some(),
+                depth,
+                best_move_changed,
+                score_drop,
+                stable_iters,
+                best_move_nodes,
+                tm_total_nodes,
+            );
 
             if clock_elapsed >= effective_soft {
                 break;
@@ -1359,6 +1355,73 @@ fn run_helper_iterative(
     best_completed
 }
 
+/// Compute the effective soft time limit after completing an iteration, combining
+/// Node-Based Time Management (Node TM) with move/score stability.
+///
+/// - For `movetime` searches, returns `budget.soft` unchanged.
+/// - For clock-based searches at `depth >= 5` with `total_nodes > 0`, scales by
+///   `node_tm_scale = (1.5 - best_move_frac) * 1.35` combined with bounded
+///   stability/instability factors so easy moves save time and uncertain positions
+///   extend without double-penalizing or ever exceeding `budget.hard`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_effective_soft_limit(
+    budget: TimeBudget,
+    is_movetime: bool,
+    depth: u32,
+    best_move_changed: bool,
+    score_drop: bool,
+    stable_iters: u32,
+    best_move_nodes: u64,
+    total_nodes: u64,
+) -> Duration {
+    if is_movetime {
+        return budget.soft;
+    }
+
+    let soft_ms = u64::try_from(budget.soft.as_millis()).unwrap_or(u64::MAX);
+    if soft_ms == 0 {
+        return Duration::ZERO;
+    }
+
+    let scaled_ms = if depth >= 5 && total_nodes > 0 {
+        let best_move_frac = (best_move_nodes as f64 / total_nodes as f64).clamp(0.0, 1.0);
+        let node_tm_scale = (1.5 - best_move_frac) * 1.35;
+
+        // Moderate stability multipliers when Node TM is active to avoid double-counting
+        // easy-move stability or newly-switched best-move low node share.
+        let stability_scale = if best_move_changed && score_drop {
+            1.45
+        } else if score_drop {
+            1.35
+        } else if best_move_changed {
+            1.20
+        } else if stable_iters >= 6 {
+            0.90
+        } else if stable_iters >= 4 {
+            0.95
+        } else {
+            1.00
+        };
+
+        ((soft_ms as f64) * node_tm_scale * stability_scale).round() as u64
+    } else if best_move_changed && score_drop {
+        (soft_ms.saturating_mul(180)) / 100
+    } else if best_move_changed || score_drop {
+        (soft_ms.saturating_mul(140)) / 100
+    } else if stable_iters >= 6 && depth >= 5 {
+        (soft_ms.saturating_mul(75)) / 100
+    } else if stable_iters >= 4 && depth >= 5 {
+        (soft_ms.saturating_mul(82)) / 100
+    } else if stable_iters >= 2 && depth >= 5 {
+        (soft_ms.saturating_mul(90)) / 100
+    } else {
+        soft_ms
+    };
+
+    Duration::from_millis(scaled_ms.max(1)).min(budget.hard)
+}
+
 fn should_stop_on_mate(score: i32, depth: u32, num_pvs: usize, limits: &SearchLimits) -> bool {
     if let Some(target_mate) = limits.mate
         && let Score::Mate(m) = Score::from_raw(score)
@@ -1452,5 +1515,141 @@ mod tests {
         searcher.clear();
         assert_eq!(searcher.main_worker.history.get(pos.turn(), &mv), 0);
         assert!(!searcher.main_worker.tables_warm);
+    }
+
+    #[test]
+    fn root_move_nodes_accumulates_accurately_and_resets_between_searches() {
+        let pos: Chess = "r1bq1rk1/ppp2ppp/2n2n2/2bpp3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+
+        let mut searcher = Searcher::with_hash_mb(2);
+        let res1 = searcher.search_simple(
+            &pos,
+            &SearchLimits {
+                depth: Some(6),
+                ..Default::default()
+            },
+        );
+        let best1 = FastMove::from_shakmaty(res1.best_move.as_ref().expect("best move"));
+        let sum1: u64 = searcher.main_worker.root_move_nodes.iter().sum();
+        let best_nodes1 = searcher.main_worker.root_move_nodes(best1);
+
+        assert!(res1.nodes > 0);
+        assert_eq!(
+            sum1, searcher.main_worker.local_nodes,
+            "sum of per-root-move nodes must exactly match worker.local_nodes"
+        );
+        assert_eq!(sum1, res1.nodes);
+        assert!(
+            best_nodes1 > 0 && best_nodes1 <= sum1,
+            "best move node count {best_nodes1} must be in (0, {sum1}]"
+        );
+
+        // A pre-stopped search must reset all root_move_nodes entries to zero.
+        let stopped = Arc::new(AtomicBool::new(true));
+        let _ = searcher.search(
+            &pos,
+            &[],
+            &SearchLimits {
+                depth: Some(6),
+                ..Default::default()
+            },
+            stopped,
+            |_| {},
+        );
+        assert_eq!(
+            searcher.main_worker.root_move_nodes.iter().sum::<u64>(),
+            0,
+            "prepare_search must reset root_move_nodes between searches"
+        );
+
+        // A subsequent search on a different position must track only its own root moves.
+        let pos2 = Chess::default();
+        let res2 = searcher.search_simple(
+            &pos2,
+            &SearchLimits {
+                depth: Some(5),
+                ..Default::default()
+            },
+        );
+        let best2 = FastMove::from_shakmaty(res2.best_move.as_ref().expect("best move"));
+        let sum2: u64 = searcher.main_worker.root_move_nodes.iter().sum();
+        assert_eq!(sum2, res2.nodes);
+        assert!(searcher.main_worker.root_move_nodes(best2) > 0);
+    }
+
+    #[test]
+    fn node_tm_scales_soft_limit_and_strictly_respects_hard_limit() {
+        let budget = TimeBudget {
+            optimal: Duration::from_millis(1_000),
+            soft: Duration::from_millis(700),
+            hard: Duration::from_millis(2_200),
+            emergency: false,
+        };
+
+        // High best-move share (90%): (1.5 - 0.90) * 1.35 = 0.81x -> tightens soft limit.
+        let easy = compute_effective_soft_limit(budget, false, 6, false, false, 0, 9_000, 10_000);
+        assert_eq!(easy, Duration::from_millis(567));
+        assert!(easy < budget.soft);
+
+        // Low best-move share (20%): (1.5 - 0.20) * 1.35 = 1.755x -> extends soft limit.
+        let complex =
+            compute_effective_soft_limit(budget, false, 6, false, false, 0, 2_000, 10_000);
+        assert_eq!(complex, Duration::from_millis(1_229));
+        assert!(complex > budget.soft);
+        assert!(complex <= budget.hard);
+
+        // Strictly monotonic: lower best-move share always allocates >= as much soft time.
+        let medium = compute_effective_soft_limit(budget, false, 6, false, false, 0, 5_000, 10_000);
+        assert!(easy < medium && medium < complex);
+
+        // Easy + high stability does not over-penalize (0.81 * 0.90 = 0.729x -> 510ms).
+        let easy_stable =
+            compute_effective_soft_limit(budget, false, 8, false, false, 6, 9_000, 10_000);
+        assert_eq!(easy_stable, Duration::from_millis(510));
+        assert!(easy_stable < easy);
+
+        // Score drop still extends even when best-move share is high.
+        let drop_high_share =
+            compute_effective_soft_limit(budget, false, 8, false, true, 5, 8_500, 10_000);
+        assert!(drop_high_share > budget.soft);
+
+        // Extreme instability + minimal share must never exceed hard limit.
+        let tight_budget = TimeBudget {
+            optimal: Duration::from_millis(1_000),
+            soft: Duration::from_millis(700),
+            hard: Duration::from_millis(1_100),
+            emergency: false,
+        };
+        let capped =
+            compute_effective_soft_limit(tight_budget, false, 8, true, true, 0, 500, 10_000);
+        assert_eq!(capped, tight_budget.hard);
+
+        // Shallow depth (< 5) bypasses Node TM and uses base stability rules.
+        let shallow_easy =
+            compute_effective_soft_limit(budget, false, 4, false, false, 0, 9_500, 10_000);
+        let shallow_complex =
+            compute_effective_soft_limit(budget, false, 4, false, false, 0, 1_000, 10_000);
+        assert_eq!(shallow_easy, budget.soft);
+        assert_eq!(shallow_complex, budget.soft);
+
+        // Fixed movetime bypasses Node TM completely.
+        let mt_soft = compute_effective_soft_limit(budget, true, 8, true, true, 0, 1_000, 10_000);
+        assert_eq!(mt_soft, budget.soft);
+
+        // Zero soft budget (emergency) stays zero.
+        let zero_budget = TimeBudget {
+            optimal: Duration::from_millis(5),
+            soft: Duration::ZERO,
+            hard: Duration::from_millis(5),
+            emergency: true,
+        };
+        assert_eq!(
+            compute_effective_soft_limit(zero_budget, false, 6, true, true, 0, 1_000, 10_000),
+            Duration::ZERO
+        );
     }
 }
