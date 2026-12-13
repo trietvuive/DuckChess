@@ -1,28 +1,31 @@
 //! Quantized NNUE evaluation with king buckets, horizontal mirroring, Finny tables,
 //! output buckets, and SIMD acceleration.
 //!
-//! **Architecture**: `(768 x 8 -> 512) x 2 -> 8` dual-perspective `SCReLU`.
-//! - Input features: `ChessBucketsMirrored` (`8` symmetric king buckets over files A–D,
-//!   horizontally mirroring all piece squares `sq ^ 7` whenever that perspective's king
-//!   is on files E–H).
-//! - Output buckets: `MaterialCount::<8>` (`bucket = (piece_count - 2) / 4`).
+//! Supports **compile-time auto-selection** between two `bullet_lib`-compatible
+//! architectures based on the embedded `net.bin` byte length ([`IS_V3_NET`]):
 //!
-//! **Quantization** (`bullet_lib` compatible):
-//! - Feature layer: `i16` weights/biases at scale `QA = 255`
-//! - Output layer: `i16` weights at scale `QB = 64` (bucket-major `[bucket][us ++ them]`),
-//!   `i32` biases at scale `QA * QB`
+//! - **v2 (`SCReLU`)**: `(768 x 8 -> 512) x 2 -> 8`
+//!   - 8 horizontally-mirrored king buckets ([`V2_KING_BUCKET_LAYOUT`])
+//!   - `SCReLU` (`clamp(x, 0, QA)^2`) activation on `512` neurons per perspective
+//!   - Binary size: `6,308,896` B unpadded / `6,308,928` B 64-byte padded
+//! - **v3 (`PairwiseMul`)**: `(768 x 12 -> 1024) x 2 -> PairwiseMul -> 8`
+//!   - 12 horizontally-mirrored king buckets ([`V3_KING_BUCKET_LAYOUT`])
+//!   - Split-half `CReLU` `PairwiseMul`: `clamp(x[i], 0, QA) * clamp(x[i + 512], 0, QA)`
+//!     producing `512` pairwise features per perspective (`1024` total into `l1`)
+//!   - Binary size: `18,892,832` B unpadded / `18,892,864` B 64-byte padded
 //!
-//! **Binary format** (`net.bin`, little-endian, optional 64-byte trailing padding):
-//! ```text
-//! l0w : i16 x (768 * 8 * 512)   feature-major [bucket * 768 + feat][hidden]  (6,291,456 B)
-//! l0b : i16 x 512               feature biases                               (    1,024 B)
-//! l1w : i16 x (8 * 2 * 512)     bucket-major [bucket][us ++ them]            (   16,384 B)
-//! l1b : i32 x 8                 output biases at scale QA * QB               (       32 B)
-//! pad : up to 32 bytes          optional bullet 64-byte alignment padding    (6,308,928 B)
-//! ```
+//! Both architectures share:
+//! - Input mirroring: `ChessBucketsMirrored` (horizontally mirroring all piece squares
+//!   `sq ^ 7` whenever that perspective's king is on files E–H)
+//! - Output buckets: `MaterialCount::<8>` (`bucket = (piece_count - 2) / 4`)
+//! - Quantization: `i16` feature weights/biases at scale `QA = 255`, `i16` bucket-major
+//!   output weights `[bucket][us ++ them]` at scale `QB = 64`, `i32` output biases at
+//!   scale `QA * QB`, and `EVAL_SCALE = 400`.
 //!
-//! Trained with `cargo run --bin train_nnue --release --features train-cuda`
-//! (or `--features train-rocm` / `--features train-metal`).
+//! Both [`NnueWeightsV2`] and [`NnueWeightsV3`] (plus their accumulator and Finny stack
+//! counterparts) are always available as first-class monomorphized types for training,
+//! validation, and tests, while [`NnueWeights`], [`Accumulator`], and [`AccumulatorStack`]
+//! alias the active embedded architecture with zero runtime dispatch overhead.
 
 mod simd;
 
@@ -39,17 +42,14 @@ use super::{
 /// Number of base `Chess768` features per king bucket (`64 squares x 6 piece types x 2 colors`).
 pub const INPUT_SIZE: usize = 768;
 
-/// Number of symmetric king buckets in `ChessBucketsMirrored`.
-pub const NUM_KING_BUCKETS: usize = 8;
-
-/// Total number of bucketed input features (`INPUT_SIZE * NUM_KING_BUCKETS = 6,144`).
-pub const TOTAL_INPUTS: usize = INPUT_SIZE * NUM_KING_BUCKETS;
-
-/// Number of neurons per perspective in the hidden layer.
-pub const HIDDEN_SIZE: usize = 512;
-
 /// Number of material-based output buckets (`MaterialCount::<8>`).
 pub const OUTPUT_BUCKETS: usize = 8;
+
+/// Number of output-layer inputs per output bucket (`us ++ them`).
+///
+/// Equals `2 * V2_HIDDEN_SIZE` (`2 * 512 = 1024`) for v2 `SCReLU` and
+/// `2 * V3_PAIRWISE_SIZE` (`2 * 512 = 1024`) for v3 `PairwiseMul`.
+pub const OUT_INPUT_SIZE: usize = 1024;
 
 /// Feature-layer quantization scale.
 pub const QA: i16 = 255;
@@ -60,16 +60,49 @@ pub const QB: i16 = 64;
 /// Sigmoid-logit to centipawn conversion factor.
 pub const EVAL_SCALE: i32 = 400;
 
+/// Number of symmetric king buckets in the v2 `(768x8 -> 512)x2 -> 8` network.
+pub const V2_NUM_KING_BUCKETS: usize = 8;
+
+/// Total bucketed input features in v2 (`768 * 8 = 6,144`).
+pub const V2_TOTAL_INPUTS: usize = INPUT_SIZE * V2_NUM_KING_BUCKETS;
+
+/// Hidden-layer width per perspective in v2.
+pub const V2_HIDDEN_SIZE: usize = 512;
+
 /// Unpadded binary payload size in bytes for the v2 `(768x8 -> 512)x2 -> 8` network.
-pub const V2_PAYLOAD_BYTES: usize = TOTAL_INPUTS * HIDDEN_SIZE * 2
-    + HIDDEN_SIZE * 2
-    + OUTPUT_BUCKETS * 2 * HIDDEN_SIZE * 2
+pub const V2_PAYLOAD_BYTES: usize = V2_TOTAL_INPUTS * V2_HIDDEN_SIZE * 2
+    + V2_HIDDEN_SIZE * 2
+    + OUTPUT_BUCKETS * OUT_INPUT_SIZE * 2
     + OUTPUT_BUCKETS * 4;
 
-/// 64-byte-padded binary size in bytes written by `bullet_lib`'s `save_quantised`.
+/// 64-byte-padded binary size in bytes written by `bullet_lib`'s `save_quantised` for v2.
 pub const V2_PADDED_BYTES: usize = V2_PAYLOAD_BYTES.next_multiple_of(64);
 
-/// Symmetric 8-bucket king layout over half-board files A–D, ranks 1–8
+/// Number of symmetric king buckets in the v3 `(768x12 -> 1024)x2 -> PairwiseMul -> 8` network.
+pub const V3_NUM_KING_BUCKETS: usize = 12;
+
+/// Total bucketed input features in v3 (`768 * 12 = 9,216`).
+pub const V3_TOTAL_INPUTS: usize = INPUT_SIZE * V3_NUM_KING_BUCKETS;
+
+/// Hidden-layer width per perspective in v3 (split into two halves of [`V3_PAIRWISE_SIZE`]).
+pub const V3_HIDDEN_SIZE: usize = 1024;
+
+/// Pairwise-multiplied hidden-layer output width per perspective in v3 (`1024 / 2 = 512`).
+pub const V3_PAIRWISE_SIZE: usize = V3_HIDDEN_SIZE / 2;
+
+/// Unpadded binary payload size in bytes for the v3 `(768x12 -> 1024)x2 -> PairwiseMul -> 8` network.
+pub const V3_PAYLOAD_BYTES: usize = V3_TOTAL_INPUTS * V3_HIDDEN_SIZE * 2
+    + V3_HIDDEN_SIZE * 2
+    + OUTPUT_BUCKETS * OUT_INPUT_SIZE * 2
+    + OUTPUT_BUCKETS * 4;
+
+/// 64-byte-padded binary size in bytes written by `bullet_lib`'s `save_quantised` for v3.
+pub const V3_PADDED_BYTES: usize = V3_PAYLOAD_BYTES.next_multiple_of(64);
+
+/// Alias for [`V3_PADDED_BYTES`] (canonical `bullet_lib` `quantised.bin` byte length for v3).
+pub const V3_NET_BYTES: usize = V3_PADDED_BYTES;
+
+/// Symmetric 8-bucket king layout for v2 over half-board files A–D, ranks 1–8
 /// (indexed as `rank * 4 + mirrored_file`, matching `bullet_lib::game::inputs::ChessBucketsMirrored`).
 ///
 /// - Rank 1: `a1/h1 -> 0`, `b1/g1 -> 1`, `c1/f1 -> 2`, `d1/e1 -> 3`
@@ -77,7 +110,7 @@ pub const V2_PADDED_BYTES: usize = V2_PAYLOAD_BYTES.next_multiple_of(64);
 /// - Ranks 3–4: `6`
 /// - Ranks 5–8: `7`
 #[rustfmt::skip]
-pub const KING_BUCKET_LAYOUT: [usize; 32] = [
+pub const V2_KING_BUCKET_LAYOUT: [usize; 32] = [
     0, 1, 2, 3,
     4, 4, 5, 5,
     6, 6, 6, 6,
@@ -88,71 +121,176 @@ pub const KING_BUCKET_LAYOUT: [usize; 32] = [
     7, 7, 7, 7,
 ];
 
-/// Full 64-square perspective-relative king bucket lookup table expanded from
-/// [`KING_BUCKET_LAYOUT`], bit-identical to `ChessBucketsMirrored::new`.
-const KING_BUCKET_TABLE: [u8; 64] = {
+/// Symmetric 12-bucket king layout for v3 over half-board files A–D, ranks 1–8
+/// (indexed as `rank * 4 + mirrored_file`, matching `bullet_lib::game::inputs::ChessBucketsMirrored`).
+///
+/// - Rank 1: `a1/h1 -> 0`, `b1/g1 -> 1`, `c1/f1 -> 2`, `d1/e1 -> 3`
+/// - Rank 2: `a2/h2 -> 4`, `b2/g2 -> 5`, `c2/f2 -> 6`, `d2/e2 -> 7`
+/// - Ranks 3–4: `a-b/g-h -> 8`, `c-d/e-f -> 9`
+/// - Ranks 5–6: `10`
+/// - Ranks 7–8: `11`
+#[rustfmt::skip]
+pub const V3_KING_BUCKET_LAYOUT: [usize; 32] = [
+     0,  1,  2,  3,
+     4,  5,  6,  7,
+     8,  8,  9,  9,
+     8,  8,  9,  9,
+    10, 10, 10, 10,
+    10, 10, 10, 10,
+    11, 11, 11, 11,
+    11, 11, 11, 11,
+];
+
+const fn expand_bucket_table(layout: &[usize; 32]) -> [u8; 64] {
     let mut expanded = [0u8; 64];
     let mut idx = 0;
     while idx < 64 {
         let file = idx % 8;
         let mirrored_file = if file < 4 { file } else { 7 - file };
-        expanded[idx] = KING_BUCKET_LAYOUT[(idx / 8) * 4 + mirrored_file] as u8;
+        expanded[idx] = layout[(idx / 8) * 4 + mirrored_file] as u8;
         idx += 1;
     }
     expanded
-};
+}
+
+/// Full 64-square perspective-relative king bucket lookup table for v2.
+const V2_KING_BUCKET_TABLE: [u8; 64] = expand_bucket_table(&V2_KING_BUCKET_LAYOUT);
+
+/// Full 64-square perspective-relative king bucket lookup table for v3.
+const V3_KING_BUCKET_TABLE: [u8; 64] = expand_bucket_table(&V3_KING_BUCKET_LAYOUT);
 
 static NET_DATA: &[u8] = include_bytes!("net.bin");
 
-/// Quantized weights for the v2 `(768x8 -> 512)x2 -> 8` SCReLU NNUE.
+/// Compile-time detection of whether the embedded `net.bin` is NNUE v3
+/// (`(768x12 -> 1024)x2 -> PairwiseMul -> 8`) rather than v2
+/// (`(768x8 -> 512)x2 -> SCReLU -> 8`).
+pub const IS_V3_NET: bool = NET_DATA.len() == V3_PAYLOAD_BYTES || NET_DATA.len() == V3_PADDED_BYTES;
+
+/// Active number of symmetric king buckets selected from embedded `net.bin`.
+pub const NUM_KING_BUCKETS: usize = if IS_V3_NET {
+    V3_NUM_KING_BUCKETS
+} else {
+    V2_NUM_KING_BUCKETS
+};
+
+/// Active total bucketed input features (`INPUT_SIZE * NUM_KING_BUCKETS`).
+pub const TOTAL_INPUTS: usize = INPUT_SIZE * NUM_KING_BUCKETS;
+
+/// Active hidden-layer neuron count per perspective selected from embedded `net.bin`.
+pub const HIDDEN_SIZE: usize = if IS_V3_NET {
+    V3_HIDDEN_SIZE
+} else {
+    V2_HIDDEN_SIZE
+};
+
+/// Active half-board king bucket layout selected from embedded `net.bin`.
+pub const KING_BUCKET_LAYOUT: [usize; 32] = if IS_V3_NET {
+    V3_KING_BUCKET_LAYOUT
+} else {
+    V2_KING_BUCKET_LAYOUT
+};
+
+const _: () = {
+    assert!(V2_TOTAL_INPUTS <= u16::MAX as usize);
+    assert!(V3_TOTAL_INPUTS <= u16::MAX as usize);
+    assert!(2 * V2_HIDDEN_SIZE == OUT_INPUT_SIZE);
+    assert!(2 * V3_PAIRWISE_SIZE == OUT_INPUT_SIZE);
+    assert!(
+        NET_DATA.len() == V2_PAYLOAD_BYTES
+            || NET_DATA.len() == V2_PADDED_BYTES
+            || NET_DATA.len() == V3_PAYLOAD_BYTES
+            || NET_DATA.len() == V3_PADDED_BYTES,
+        "embedded net.bin length must match NNUE v2 or NNUE v3 format",
+    );
+};
+
+/// Quantized weights for a const-generic dual-perspective NNUE architecture.
+///
+/// - v2 ([`NnueWeightsV2`]): `K = 8`, `H = 512`, `PAIRWISE = false` (`SCReLU`)
+/// - v3 ([`NnueWeightsV3`]): `K = 12`, `H = 1024`, `PAIRWISE = true` (`CReLU + PairwiseMul`)
 #[repr(align(64))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NnueWeights {
-    /// Feature weights in feature-major `[TOTAL_INPUTS][HIDDEN_SIZE]` order:
+pub struct GenericWeights<const K: usize, const H: usize, const PAIRWISE: bool> {
+    /// Feature weights in feature-major `[INPUT_SIZE * K][H]` order:
     /// activating feature `f` adds `ft_weights[f]` directly to the accumulator.
-    ft_weights: Box<[[i16; HIDDEN_SIZE]]>,
+    ft_weights: Box<[[i16; H]]>,
 
-    /// Feature biases `[HIDDEN_SIZE]`.
-    ft_biases: [i16; HIDDEN_SIZE],
+    /// Feature biases `[H]`.
+    ft_biases: [i16; H],
 
-    /// Output weights `[OUTPUT_BUCKETS][2 * HIDDEN_SIZE]`:
-    /// `[..HIDDEN_SIZE]` for side to move (`us`), `[HIDDEN_SIZE..]` for opponent (`them`).
-    out_weights: [[i16; 2 * HIDDEN_SIZE]; OUTPUT_BUCKETS],
+    /// Output weights `[OUTPUT_BUCKETS][OUT_INPUT_SIZE]`:
+    /// `[..OUT_INPUT_SIZE / 2]` for side to move (`us`), `[OUT_INPUT_SIZE / 2..]` for opponent (`them`).
+    out_weights: [[i16; OUT_INPUT_SIZE]; OUTPUT_BUCKETS],
 
     /// Output biases `[OUTPUT_BUCKETS]` at scale `QA * QB`.
     out_bias: [i32; OUTPUT_BUCKETS],
 
     /// True when every output weight satisfies `|w| <= 128`, enabling fast `i16`
-    /// `vpmaddwd` SIMD output evaluation (`255 * 128 = 32,640 <= i16::MAX`).
+    /// `vpmaddwd` / `vmlal_s16` SIMD output evaluation (`255 * 128 = 32,640 <= i16::MAX`).
     l1w_fits_i16: bool,
 }
 
-impl NnueWeights {
-    /// Parse a quantized v2 network binary (exact payload or 64-byte padded).
+/// Quantized weights for the v2 `(768x8 -> 512)x2 -> 8` `SCReLU` NNUE.
+pub type NnueWeightsV2 = GenericWeights<V2_NUM_KING_BUCKETS, V2_HIDDEN_SIZE, false>;
+
+/// Quantized weights for the v3 `(768x12 -> 1024)x2 -> PairwiseMul -> 8` NNUE.
+pub type NnueWeightsV3 = GenericWeights<V3_NUM_KING_BUCKETS, V3_HIDDEN_SIZE, true>;
+
+/// Active quantized NNUE weights type matching the embedded `net.bin`.
+pub type NnueWeights = GenericWeights<NUM_KING_BUCKETS, HIDDEN_SIZE, IS_V3_NET>;
+
+impl<const K: usize, const H: usize, const PAIRWISE: bool> GenericWeights<K, H, PAIRWISE> {
+    /// Total bucketed input count (`INPUT_SIZE * K`).
+    pub const TOTAL_INPUTS: usize = INPUT_SIZE * K;
+
+    /// Unpadded binary payload size in bytes for this architecture.
+    pub const PAYLOAD_BYTES: usize = Self::TOTAL_INPUTS * H * 2
+        + H * 2
+        + OUTPUT_BUCKETS * OUT_INPUT_SIZE * 2
+        + OUTPUT_BUCKETS * 4;
+
+    /// 64-byte-padded binary size in bytes written by `bullet_lib`'s `save_quantised`.
+    pub const PADDED_BYTES: usize = Self::PAYLOAD_BYTES.next_multiple_of(64);
+
+    /// Parse a quantized network binary (exact payload or 64-byte padded).
     ///
     /// # Errors
-    /// Returns an error string if `data.len()` does not match [`V2_PAYLOAD_BYTES`]
-    /// or [`V2_PADDED_BYTES`].
+    /// Returns an error string if `data.len()` does not match [`Self::PAYLOAD_BYTES`]
+    /// or [`Self::PADDED_BYTES`].
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        if data.len() != V2_PAYLOAD_BYTES && data.len() != V2_PADDED_BYTES {
+        const {
+            assert!(
+                if PAIRWISE {
+                    H == OUT_INPUT_SIZE
+                } else {
+                    2 * H == OUT_INPUT_SIZE
+                },
+                "GenericWeights hidden width must match OUT_INPUT_SIZE",
+            );
+        };
+
+        if data.len() != Self::PAYLOAD_BYTES && data.len() != Self::PADDED_BYTES {
+            let arch = if PAIRWISE { "v3" } else { "v2" };
             return Err(format!(
-                "invalid NNUE v2 binary length: expected {V2_PAYLOAD_BYTES} (unpadded) or \
-                 {V2_PADDED_BYTES} (padded) bytes, got {}",
+                "invalid NNUE {arch} binary length: expected {} (unpadded) or \
+                 {} (padded) bytes, got {}",
+                Self::PAYLOAD_BYTES,
+                Self::PADDED_BYTES,
                 data.len(),
             ));
         }
 
         let mut cursor = data;
 
-        let mut ft_weights = vec![[0i16; HIDDEN_SIZE]; TOTAL_INPUTS].into_boxed_slice();
+        let mut ft_weights = vec![[0i16; H]; Self::TOTAL_INPUTS].into_boxed_slice();
         for row in &mut ft_weights {
             read_i16_into(&mut cursor, row);
         }
 
-        let mut ft_biases = [0i16; HIDDEN_SIZE];
+        let mut ft_biases = [0i16; H];
         read_i16_into(&mut cursor, &mut ft_biases);
 
-        let mut out_weights = [[0i16; 2 * HIDDEN_SIZE]; OUTPUT_BUCKETS];
+        let mut out_weights = [[0i16; OUT_INPUT_SIZE]; OUTPUT_BUCKETS];
         for bucket in &mut out_weights {
             read_i16_into(&mut cursor, bucket);
         }
@@ -189,9 +327,50 @@ impl NnueWeights {
     /// Static evaluation of a raw [`Board`] and side to move `turn` in centipawns.
     #[must_use]
     pub fn evaluate_board(&self, board: &Board, turn: Color) -> i32 {
-        let acc = Accumulator::from_board_with_weights(board, self);
+        let acc = GenericAccumulator::from_board_with_weights(board, self);
         let bucket = output_bucket(board.occupied().count());
         acc.evaluate_with_weights(self, turn, bucket)
+    }
+
+    /// Static evaluation of a [`FastPos`] from `pos.turn()` in centipawns.
+    #[must_use]
+    pub(crate) fn evaluate_fast(&self, pos: &FastPos) -> i32 {
+        let w_king = pos.king_of(Color::White).unwrap_or(Square::E1);
+        let b_king = pos.king_of(Color::Black).unwrap_or(Square::E8);
+        let mut white_features = [0usize; 64];
+        let mut black_features = [0usize; 64];
+        let mut count = 0usize;
+
+        for sq in pos.occupied() {
+            if let Some(piece) = pos.piece_at(sq) {
+                white_features[count] =
+                    feature_index_for::<K>(piece.role, piece.color, sq, w_king, Color::White);
+                black_features[count] =
+                    feature_index_for::<K>(piece.role, piece.color, sq, b_king, Color::Black);
+                count += 1;
+            }
+        }
+
+        let mut acc = GenericAccumulator::<K, H, PAIRWISE> {
+            white: [0; H],
+            black: [0; H],
+            white_king: w_king,
+            black_king: b_king,
+            piece_count: count as u8,
+        };
+        simd::accumulate_features(
+            &mut acc.white,
+            &self.ft_biases,
+            &self.ft_weights,
+            &white_features[..count],
+        );
+        simd::accumulate_features(
+            &mut acc.black,
+            &self.ft_biases,
+            &self.ft_weights,
+            &black_features[..count],
+        );
+        acc.evaluate_with_weights(self, pos.turn(), output_bucket(count))
     }
 }
 
@@ -206,7 +385,7 @@ pub fn default_weights() -> &'static NnueWeights {
 
 fn load_weights() -> NnueWeights {
     NnueWeights::from_bytes(NET_DATA)
-        .expect("embedded v2 net.bin must be a valid (768x8 -> 512)x2 -> 8 quantized network")
+        .expect("embedded net.bin must be a valid quantized NNUE v2 or v3 network")
 }
 
 fn read_i16_into(cursor: &mut &[u8], dst: &mut [i16]) {
@@ -237,15 +416,39 @@ pub const fn should_mirror(king_sq: Square) -> bool {
     (king_sq as usize & 4) != 0
 }
 
-/// Map a king square to its `ChessBucketsMirrored` king bucket in `[0, NUM_KING_BUCKETS)`.
-#[must_use]
 #[inline]
-pub const fn king_bucket(king_sq: Square, perspective: Color) -> usize {
+const fn king_bucket_for<const K: usize>(king_sq: Square, perspective: Color) -> usize {
     let rel_sq = match perspective {
         Color::White => king_sq as usize,
         Color::Black => (king_sq as usize) ^ 56,
     };
-    KING_BUCKET_TABLE[rel_sq] as usize
+    let table = if K == V3_NUM_KING_BUCKETS {
+        &V3_KING_BUCKET_TABLE
+    } else {
+        &V2_KING_BUCKET_TABLE
+    };
+    table[rel_sq] as usize
+}
+
+/// Map a king square to its v2 `ChessBucketsMirrored` king bucket in `[0, 8)`.
+#[must_use]
+#[inline]
+pub const fn king_bucket_v2(king_sq: Square, perspective: Color) -> usize {
+    king_bucket_for::<V2_NUM_KING_BUCKETS>(king_sq, perspective)
+}
+
+/// Map a king square to its v3 `ChessBucketsMirrored` king bucket in `[0, 12)`.
+#[must_use]
+#[inline]
+pub const fn king_bucket_v3(king_sq: Square, perspective: Color) -> usize {
+    king_bucket_for::<V3_NUM_KING_BUCKETS>(king_sq, perspective)
+}
+
+/// Map a king square to its active `ChessBucketsMirrored` king bucket in `[0, NUM_KING_BUCKETS)`.
+#[must_use]
+#[inline]
+pub const fn king_bucket(king_sq: Square, perspective: Color) -> usize {
+    king_bucket_for::<NUM_KING_BUCKETS>(king_sq, perspective)
 }
 
 /// Map total piece count (`2..=32`) to an output bucket in `[0, OUTPUT_BUCKETS)`,
@@ -262,24 +465,15 @@ pub const fn output_bucket(piece_count: usize) -> usize {
     }
 }
 
-/// Map `(role, piece_color, square)` under `(king_sq, perspective)` to a
-/// `ChessBucketsMirrored` feature index in `[0, TOTAL_INPUTS)`.
-///
-/// Layout: `bucket * 768 + color_offset + piece_type * 64 + sq_rel`, where:
-/// - `bucket = king_bucket(king_sq, perspective)`
-/// - `color_offset` is `0` for own pieces and `384` for opponent pieces
-/// - `sq_rel` applies rank flip (`^ 56`) for Black and horizontal mirror (`^ 7`)
-///   whenever `should_mirror(king_sq)` is true (king on files E–H).
-#[must_use]
 #[inline]
-pub const fn feature_index(
+const fn feature_index_for<const K: usize>(
     role: Role,
     piece_color: Color,
     square: Square,
     king_sq: Square,
     perspective: Color,
 ) -> usize {
-    let bucket = king_bucket(king_sq, perspective);
+    let bucket = king_bucket_for::<K>(king_sq, perspective);
     let mirror_mask = if should_mirror(king_sq) { 7 } else { 0 };
     let sq_flip = match perspective {
         Color::White => mirror_mask,
@@ -305,9 +499,61 @@ pub const fn feature_index(
     bucket * INPUT_SIZE + color_offset + piece_type * 64 + sq
 }
 
+/// Map `(role, piece_color, square)` under `(king_sq, perspective)` to a v2
+/// `ChessBucketsMirrored` feature index in `[0, V2_TOTAL_INPUTS)`.
+#[must_use]
 #[inline]
-const fn perspective_king_changed(old_k: Square, new_k: Square, perspective: Color) -> bool {
-    king_bucket(old_k, perspective) != king_bucket(new_k, perspective)
+pub const fn feature_index_v2(
+    role: Role,
+    piece_color: Color,
+    square: Square,
+    king_sq: Square,
+    perspective: Color,
+) -> usize {
+    feature_index_for::<V2_NUM_KING_BUCKETS>(role, piece_color, square, king_sq, perspective)
+}
+
+/// Map `(role, piece_color, square)` under `(king_sq, perspective)` to a v3
+/// `ChessBucketsMirrored` feature index in `[0, V3_TOTAL_INPUTS)`.
+#[must_use]
+#[inline]
+pub const fn feature_index_v3(
+    role: Role,
+    piece_color: Color,
+    square: Square,
+    king_sq: Square,
+    perspective: Color,
+) -> usize {
+    feature_index_for::<V3_NUM_KING_BUCKETS>(role, piece_color, square, king_sq, perspective)
+}
+
+/// Map `(role, piece_color, square)` under `(king_sq, perspective)` to an active
+/// `ChessBucketsMirrored` feature index in `[0, TOTAL_INPUTS)`.
+///
+/// Layout: `bucket * 768 + color_offset + piece_type * 64 + sq_rel`, where:
+/// - `bucket = king_bucket(king_sq, perspective)`
+/// - `color_offset` is `0` for own pieces and `384` for opponent pieces
+/// - `sq_rel` applies rank flip (`^ 56`) for Black and horizontal mirror (`^ 7`)
+///   whenever `should_mirror(king_sq)` is true (king on files E–H).
+#[must_use]
+#[inline]
+pub const fn feature_index(
+    role: Role,
+    piece_color: Color,
+    square: Square,
+    king_sq: Square,
+    perspective: Color,
+) -> usize {
+    feature_index_for::<NUM_KING_BUCKETS>(role, piece_color, square, king_sq, perspective)
+}
+
+#[inline]
+const fn perspective_king_changed<const K: usize>(
+    old_k: Square,
+    new_k: Square,
+    perspective: Color,
+) -> bool {
+    king_bucket_for::<K>(old_k, perspective) != king_bucket_for::<K>(new_k, perspective)
         || should_mirror(old_k) != should_mirror(new_k)
 }
 
@@ -343,19 +589,28 @@ fn extract_piece_bitboards(board: &Board) -> [u64; 12] {
 /// from a [`Chess`] position and incremental non-king-bucket feature updates.
 #[repr(align(64))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Accumulator {
-    white: [i16; HIDDEN_SIZE],
-    black: [i16; HIDDEN_SIZE],
+pub struct GenericAccumulator<const K: usize, const H: usize, const PAIRWISE: bool> {
+    white: [i16; H],
+    black: [i16; H],
     white_king: Square,
     black_king: Square,
     piece_count: u8,
 }
 
-impl Accumulator {
-    /// Accumulator initialized to feature biases (no active pieces).
+/// Dual-perspective hidden-layer accumulator for NNUE v2 (`H = 512`).
+pub type AccumulatorV2 = GenericAccumulator<V2_NUM_KING_BUCKETS, V2_HIDDEN_SIZE, false>;
+
+/// Dual-perspective hidden-layer accumulator for NNUE v3 (`H = 1024`).
+pub type AccumulatorV3 = GenericAccumulator<V3_NUM_KING_BUCKETS, V3_HIDDEN_SIZE, true>;
+
+/// Active dual-perspective NNUE accumulator type matching the embedded `net.bin`.
+pub type Accumulator = GenericAccumulator<NUM_KING_BUCKETS, HIDDEN_SIZE, IS_V3_NET>;
+
+impl<const K: usize, const H: usize, const PAIRWISE: bool> GenericAccumulator<K, H, PAIRWISE> {
+    /// Accumulator initialized to `weights`'s feature biases (no active pieces).
     #[must_use]
-    pub fn empty() -> Self {
-        let biases = WEIGHTS.ft_biases;
+    pub fn empty_with_weights(weights: &GenericWeights<K, H, PAIRWISE>) -> Self {
+        let biases = weights.ft_biases;
         Self {
             white: biases,
             black: biases,
@@ -365,24 +620,24 @@ impl Accumulator {
         }
     }
 
-    /// Build an accumulator from scratch for `pos` using the default weights.
-    #[must_use]
-    pub fn from_position(pos: &Chess) -> Self {
-        Self::from_position_with_weights(pos, &WEIGHTS)
-    }
-
     /// Build an accumulator from scratch for `pos` using explicit `weights`.
     #[must_use]
-    pub fn from_position_with_weights(pos: &Chess, weights: &NnueWeights) -> Self {
+    pub fn from_position_with_weights(
+        pos: &Chess,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) -> Self {
         Self::from_board_with_weights(pos.board(), weights)
     }
 
     /// Build an accumulator from scratch for a raw [`Board`] using explicit `weights`.
     #[must_use]
-    pub fn from_board_with_weights(board: &Board, weights: &NnueWeights) -> Self {
+    pub fn from_board_with_weights(
+        board: &Board,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) -> Self {
         let mut acc = Self {
-            white: [0; HIDDEN_SIZE],
-            black: [0; HIDDEN_SIZE],
+            white: [0; H],
+            black: [0; H],
             white_king: Square::E1,
             black_king: Square::E8,
             piece_count: 0,
@@ -391,18 +646,17 @@ impl Accumulator {
         acc
     }
 
-    /// Recompute both perspectives from `pos` using the default weights.
-    pub fn refresh(&mut self, pos: &Chess) {
-        self.refresh_board_with_weights(pos.board(), &WEIGHTS);
-    }
-
     /// Recompute both perspectives from `pos` using explicit `weights`.
-    pub fn refresh_with_weights(&mut self, pos: &Chess, weights: &NnueWeights) {
+    pub fn refresh_with_weights(&mut self, pos: &Chess, weights: &GenericWeights<K, H, PAIRWISE>) {
         self.refresh_board_with_weights(pos.board(), weights);
     }
 
     /// Recompute both perspectives from a raw [`Board`] using explicit `weights`.
-    pub fn refresh_board_with_weights(&mut self, board: &Board, weights: &NnueWeights) {
+    pub fn refresh_board_with_weights(
+        &mut self,
+        board: &Board,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) {
         let w_king = board.king_of(Color::White).unwrap_or(Square::E1);
         let b_king = board.king_of(Color::Black).unwrap_or(Square::E8);
         self.white_king = w_king;
@@ -415,9 +669,9 @@ impl Accumulator {
         for sq in board.occupied() {
             if let Some(piece) = board.piece_at(sq) {
                 white_features[count] =
-                    feature_index(piece.role, piece.color, sq, w_king, Color::White);
+                    feature_index_for::<K>(piece.role, piece.color, sq, w_king, Color::White);
                 black_features[count] =
-                    feature_index(piece.role, piece.color, sq, b_king, Color::Black);
+                    feature_index_for::<K>(piece.role, piece.color, sq, b_king, Color::Black);
                 count += 1;
             }
         }
@@ -437,26 +691,114 @@ impl Accumulator {
         );
     }
 
+    /// Incrementally activate `(role, color)` on `sq` for both perspectives using `weights`
+    /// (assumes neither perspective's king bucket or mirror state changed).
+    pub fn add_piece_with_weights(
+        &mut self,
+        role: Role,
+        color: Color,
+        sq: Square,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) {
+        let wf = feature_index_for::<K>(role, color, sq, self.white_king, Color::White);
+        let bf = feature_index_for::<K>(role, color, sq, self.black_king, Color::Black);
+        simd::vec_add_i16(&mut self.white, &weights.ft_weights[wf]);
+        simd::vec_add_i16(&mut self.black, &weights.ft_weights[bf]);
+        self.piece_count = self.piece_count.saturating_add(1);
+    }
+
+    /// Incrementally deactivate `(role, color)` on `sq` for both perspectives using `weights`
+    /// (assumes neither perspective's king bucket or mirror state changed).
+    pub fn remove_piece_with_weights(
+        &mut self,
+        role: Role,
+        color: Color,
+        sq: Square,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) {
+        let wf = feature_index_for::<K>(role, color, sq, self.white_king, Color::White);
+        let bf = feature_index_for::<K>(role, color, sq, self.black_king, Color::Black);
+        simd::vec_sub_i16(&mut self.white, &weights.ft_weights[wf]);
+        simd::vec_sub_i16(&mut self.black, &weights.ft_weights[bf]);
+        self.piece_count = self.piece_count.saturating_sub(1);
+    }
+
+    /// Evaluate the output layer for `turn` using the tracked piece count and explicit `weights`.
+    #[must_use]
+    #[inline]
+    pub fn evaluate_tracked_with_weights(
+        &self,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+        turn: Color,
+    ) -> i32 {
+        self.evaluate_with_weights(weights, turn, output_bucket(usize::from(self.piece_count)))
+    }
+
+    /// Evaluate the output layer for `turn` and explicit output `bucket` using `weights`.
+    #[must_use]
+    #[inline]
+    pub fn evaluate_with_weights(
+        &self,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+        turn: Color,
+        bucket: usize,
+    ) -> i32 {
+        let (us, them) = match turn {
+            Color::White => (&self.white, &self.black),
+            Color::Black => (&self.black, &self.white),
+        };
+
+        let out_w = &weights.out_weights[bucket];
+        let (us_w, them_w) = out_w.split_at(OUT_INPUT_SIZE / 2);
+        let dot = if PAIRWISE {
+            if weights.l1w_fits_i16 {
+                simd::pairwise_dot_pair_fast(us, them, us_w, them_w)
+            } else {
+                simd::pairwise_dot_pair(us, them, us_w, them_w)
+            }
+        } else if weights.l1w_fits_i16 {
+            simd::screlu_dot_pair_fast(us, them, us_w, them_w)
+        } else {
+            simd::screlu_dot_pair(us, them, us_w, them_w)
+        };
+
+        // Both SCReLU (`clamp(a)^2 * w`) and PairwiseMul (`clamp(a) * clamp(b) * w`)
+        // produce `dot` at scale `QA^2 * QB`.
+        // `out_bias[bucket]` is at scale `QA * QB` — multiply by `QA` to match.
+        let raw = dot + i64::from(weights.out_bias[bucket]) * i64::from(QA);
+        let divisor = i64::from(QA) * i64::from(QA) * i64::from(QB);
+        ((raw * i64::from(EVAL_SCALE)) / divisor) as i32
+    }
+}
+
+impl Accumulator {
+    /// Accumulator initialized to feature biases (no active pieces).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::empty_with_weights(&WEIGHTS)
+    }
+
+    /// Build an accumulator from scratch for `pos` using the default weights.
+    #[must_use]
+    pub fn from_position(pos: &Chess) -> Self {
+        Self::from_position_with_weights(pos, &WEIGHTS)
+    }
+
+    /// Recompute both perspectives from `pos` using the default weights.
+    pub fn refresh(&mut self, pos: &Chess) {
+        self.refresh_board_with_weights(pos.board(), &WEIGHTS);
+    }
+
     /// Incrementally activate `(role, color)` on `sq` for both perspectives
     /// (assumes neither perspective's king bucket or mirror state changed).
     pub fn add_piece(&mut self, role: Role, color: Color, sq: Square) {
-        let w = &*WEIGHTS;
-        let wf = feature_index(role, color, sq, self.white_king, Color::White);
-        let bf = feature_index(role, color, sq, self.black_king, Color::Black);
-        simd::vec_add_i16(&mut self.white, &w.ft_weights[wf]);
-        simd::vec_add_i16(&mut self.black, &w.ft_weights[bf]);
-        self.piece_count = self.piece_count.saturating_add(1);
+        self.add_piece_with_weights(role, color, sq, &WEIGHTS);
     }
 
     /// Incrementally deactivate `(role, color)` on `sq` for both perspectives
     /// (assumes neither perspective's king bucket or mirror state changed).
     pub fn remove_piece(&mut self, role: Role, color: Color, sq: Square) {
-        let w = &*WEIGHTS;
-        let wf = feature_index(role, color, sq, self.white_king, Color::White);
-        let bf = feature_index(role, color, sq, self.black_king, Color::Black);
-        simd::vec_sub_i16(&mut self.white, &w.ft_weights[wf]);
-        simd::vec_sub_i16(&mut self.black, &w.ft_weights[bf]);
-        self.piece_count = self.piece_count.saturating_sub(1);
+        self.remove_piece_with_weights(role, color, sq, &WEIGHTS);
     }
 
     /// Evaluate the output layer for `turn` (side to move) in centipawns using
@@ -472,30 +814,6 @@ impl Accumulator {
     #[inline]
     pub fn evaluate_bucket(&self, turn: Color, bucket: usize) -> i32 {
         self.evaluate_with_weights(&WEIGHTS, turn, bucket)
-    }
-
-    /// Evaluate the output layer for `turn` and explicit output `bucket` using `weights`.
-    #[must_use]
-    #[inline]
-    pub fn evaluate_with_weights(&self, weights: &NnueWeights, turn: Color, bucket: usize) -> i32 {
-        let (us, them) = match turn {
-            Color::White => (&self.white, &self.black),
-            Color::Black => (&self.black, &self.white),
-        };
-
-        let out_w = &weights.out_weights[bucket];
-        let (us_w, them_w) = out_w.split_at(HIDDEN_SIZE);
-        let dot = if weights.l1w_fits_i16 {
-            simd::screlu_dot_pair_fast(us, them, us_w, them_w)
-        } else {
-            simd::screlu_dot_pair(us, them, us_w, them_w)
-        };
-
-        // dot is at scale QA^2 * QB.
-        // out_bias[bucket] is at scale QA * QB — scale by QA to match.
-        let raw = dot + i64::from(weights.out_bias[bucket]) * i64::from(QA);
-        let divisor = i64::from(QA) * i64::from(QA) * i64::from(QB);
-        ((raw * i64::from(EVAL_SCALE)) / divisor) as i32
     }
 }
 
@@ -514,43 +832,7 @@ pub fn evaluate(pos: &Chess) -> i32 {
 /// Static NNUE evaluation of a [`FastPos`] from `pos.turn()` in centipawns.
 #[must_use]
 pub(crate) fn evaluate_fast(pos: &FastPos) -> i32 {
-    let w = &*WEIGHTS;
-    let w_king = pos.king_of(Color::White).unwrap_or(Square::E1);
-    let b_king = pos.king_of(Color::Black).unwrap_or(Square::E8);
-    let mut white_features = [0usize; 64];
-    let mut black_features = [0usize; 64];
-    let mut count = 0usize;
-
-    for sq in pos.occupied() {
-        if let Some(piece) = pos.piece_at(sq) {
-            white_features[count] =
-                feature_index(piece.role, piece.color, sq, w_king, Color::White);
-            black_features[count] =
-                feature_index(piece.role, piece.color, sq, b_king, Color::Black);
-            count += 1;
-        }
-    }
-
-    let mut acc = Accumulator {
-        white: [0; HIDDEN_SIZE],
-        black: [0; HIDDEN_SIZE],
-        white_king: w_king,
-        black_king: b_king,
-        piece_count: count as u8,
-    };
-    simd::accumulate_features(
-        &mut acc.white,
-        &w.ft_biases,
-        &w.ft_weights,
-        &white_features[..count],
-    );
-    simd::accumulate_features(
-        &mut acc.black,
-        &w.ft_biases,
-        &w.ft_weights,
-        &black_features[..count],
-    );
-    acc.evaluate_with_weights(w, pos.turn(), output_bucket(count))
+    WEIGHTS.evaluate_fast(pos)
 }
 
 /// Number of plies cached incrementally in [`AccumulatorStack`].
@@ -563,13 +845,13 @@ const STACK_CAPACITY: usize = 256;
 /// bitboards for one `(perspective, mirror_state, king_bucket)` triple.
 #[repr(align(64))]
 #[derive(Clone, Debug)]
-struct FinnyEntry {
-    acc: [i16; HIDDEN_SIZE],
+struct FinnyEntry<const H: usize> {
+    acc: [i16; H],
     boards: [u64; 12],
 }
 
-impl FinnyEntry {
-    fn new(biases: &[i16; HIDDEN_SIZE]) -> Self {
+impl<const H: usize> FinnyEntry<H> {
+    fn new(biases: &[i16; H]) -> Self {
         Self {
             acc: *biases,
             boards: [0u64; 12],
@@ -578,31 +860,29 @@ impl FinnyEntry {
 }
 
 /// Per-perspective, per-mirror-state, per-king-bucket Finny refresh cache
-/// (`2 colors x 2 mirror states x 8 buckets = 32` entries, ~36 KiB heap-allocated).
+/// (`2 colors x 2 mirror states x K buckets`, heap-allocated directly without
+/// large stack temporaries).
 #[derive(Clone, Debug)]
-struct FinnyTable {
-    entries: [[[FinnyEntry; NUM_KING_BUCKETS]; 2]; 2],
+struct FinnyTable<const K: usize, const H: usize> {
+    entries: Box<[FinnyEntry<H>]>,
 }
 
-impl FinnyTable {
-    fn new(biases: &[i16; HIDDEN_SIZE]) -> Box<Self> {
-        let entry = FinnyEntry::new(biases);
-        Box::new(Self {
-            entries: std::array::from_fn(|_| {
-                std::array::from_fn(|_| std::array::from_fn(|_| entry.clone()))
-            }),
-        })
+impl<const K: usize, const H: usize> FinnyTable<K, H> {
+    fn new(biases: &[i16; H]) -> Self {
+        Self {
+            entries: vec![FinnyEntry::new(biases); 2 * 2 * K].into_boxed_slice(),
+        }
     }
 
     /// Update the Finny slot for `(perspective, king_sq)` by diffing `board` against
     /// the cached piece bitboards, then copy the refreshed accumulator into `dst`.
-    fn refresh_perspective(
+    fn refresh_perspective<const PAIRWISE: bool>(
         &mut self,
         board: &Board,
         perspective: Color,
         king_sq: Square,
-        weights: &NnueWeights,
-        dst: &mut [i16; HIDDEN_SIZE],
+        weights: &GenericWeights<K, H, PAIRWISE>,
+        dst: &mut [i16; H],
     ) {
         self.refresh_perspective_boards(
             extract_piece_bitboards(board),
@@ -615,13 +895,13 @@ impl FinnyTable {
     }
 
     /// Update the Finny slot for `(perspective, king_sq)` directly from `FastPos` bitboards.
-    fn refresh_perspective_fast(
+    fn refresh_perspective_fast<const PAIRWISE: bool>(
         &mut self,
         pos: &FastPos,
         perspective: Color,
         king_sq: Square,
-        weights: &NnueWeights,
-        dst: &mut [i16; HIDDEN_SIZE],
+        weights: &GenericWeights<K, H, PAIRWISE>,
+        dst: &mut [i16; H],
     ) {
         self.refresh_perspective_boards(
             pos.piece_bitboards(),
@@ -633,21 +913,21 @@ impl FinnyTable {
         );
     }
 
-    fn refresh_perspective_boards(
+    fn refresh_perspective_boards<const PAIRWISE: bool>(
         &mut self,
         cur_boards: [u64; 12],
         cur_pieces: usize,
         perspective: Color,
         king_sq: Square,
-        weights: &NnueWeights,
-        dst: &mut [i16; HIDDEN_SIZE],
+        weights: &GenericWeights<K, H, PAIRWISE>,
+        dst: &mut [i16; H],
     ) {
         let p_idx = usize::from(perspective == Color::Black);
         let mirror = should_mirror(king_sq);
         let m_idx = usize::from(mirror);
-        let bucket = king_bucket(king_sq, perspective);
+        let bucket = king_bucket_for::<K>(king_sq, perspective);
 
-        let entry = &mut self.entries[p_idx][m_idx][bucket];
+        let entry = &mut self.entries[(p_idx * 2 + m_idx) * K + bucket];
         let was_empty = entry.boards == [0u64; 12];
 
         let mirror_mask = if mirror { 7 } else { 0 };
@@ -772,11 +1052,11 @@ enum PerspectiveDelta {
     Add { add: u16 },
 }
 
-/// Compact per-ply metadata kept separate from `2 KiB` accumulators so push/pop
+/// Compact per-ply metadata kept separate from accumulators so push/pop
 /// traffic on un-evaluated cut-nodes stays hot in L1 cache.
 #[derive(Clone, Copy, Debug)]
 struct PlyMeta {
-    /// Index into `AccumulatorStack::accs` holding (or destined to hold) this ply.
+    /// Index into `GenericAccumulatorStack::accs` holding (or destined to hold) this ply.
     acc_idx: u16,
     /// Per-perspective dirty flag (`[White, Black]`).
     dirty: [bool; 2],
@@ -801,7 +1081,7 @@ impl Default for PlyMeta {
 }
 
 #[inline]
-fn compute_perspective_delta(
+fn compute_perspective_delta<const K: usize>(
     color: Color,
     mv: &Move,
     king_sq: Square,
@@ -816,11 +1096,12 @@ fn compute_perspective_delta(
             promotion,
         } => {
             let new_role = promotion.unwrap_or(role);
-            let sub1 = feature_index(role, color, from, king_sq, perspective) as u16;
-            let add = feature_index(new_role, color, to, king_sq, perspective) as u16;
+            let sub1 = feature_index_for::<K>(role, color, from, king_sq, perspective) as u16;
+            let add = feature_index_for::<K>(new_role, color, to, king_sq, perspective) as u16;
 
             if let Some(cap_role) = capture {
-                let sub2 = feature_index(cap_role, !color, to, king_sq, perspective) as u16;
+                let sub2 =
+                    feature_index_for::<K>(cap_role, !color, to, king_sq, perspective) as u16;
                 PerspectiveDelta::SubSubAdd { sub1, sub2, add }
             } else {
                 PerspectiveDelta::SubAdd { sub: sub1, add }
@@ -829,9 +1110,10 @@ fn compute_perspective_delta(
         Move::EnPassant { from, to } => {
             let cap_sq = Square::from_coords(to.file(), from.rank());
             PerspectiveDelta::SubSubAdd {
-                sub1: feature_index(Role::Pawn, color, from, king_sq, perspective) as u16,
-                sub2: feature_index(Role::Pawn, !color, cap_sq, king_sq, perspective) as u16,
-                add: feature_index(Role::Pawn, color, to, king_sq, perspective) as u16,
+                sub1: feature_index_for::<K>(Role::Pawn, color, from, king_sq, perspective) as u16,
+                sub2: feature_index_for::<K>(Role::Pawn, !color, cap_sq, king_sq, perspective)
+                    as u16,
+                add: feature_index_for::<K>(Role::Pawn, color, to, king_sq, perspective) as u16,
             }
         }
         Move::Castle { king, rook } => {
@@ -839,20 +1121,22 @@ fn compute_perspective_delta(
             let king_to = Square::from_coords(side.king_to_file(), king.rank());
             let rook_to = Square::from_coords(side.rook_to_file(), rook.rank());
             PerspectiveDelta::SubSubAddAdd {
-                sub1: feature_index(Role::King, color, king, king_sq, perspective) as u16,
-                sub2: feature_index(Role::Rook, color, rook, king_sq, perspective) as u16,
-                add1: feature_index(Role::King, color, king_to, king_sq, perspective) as u16,
-                add2: feature_index(Role::Rook, color, rook_to, king_sq, perspective) as u16,
+                sub1: feature_index_for::<K>(Role::King, color, king, king_sq, perspective) as u16,
+                sub2: feature_index_for::<K>(Role::Rook, color, rook, king_sq, perspective) as u16,
+                add1: feature_index_for::<K>(Role::King, color, king_to, king_sq, perspective)
+                    as u16,
+                add2: feature_index_for::<K>(Role::Rook, color, rook_to, king_sq, perspective)
+                    as u16,
             }
         }
         Move::Put { role, to } => PerspectiveDelta::Add {
-            add: feature_index(role, color, to, king_sq, perspective) as u16,
+            add: feature_index_for::<K>(role, color, to, king_sq, perspective) as u16,
         },
     }
 }
 
 #[inline]
-fn compute_perspective_delta_fast(
+fn compute_perspective_delta_fast<const K: usize>(
     pos: &FastPos,
     mv: FastMove,
     king_sq: Square,
@@ -870,25 +1154,25 @@ fn compute_perspective_delta_fast(
         let king_to = side.king_to(color);
         let rook_to = side.rook_to(color);
         PerspectiveDelta::SubSubAddAdd {
-            sub1: feature_index(Role::King, color, from, king_sq, perspective) as u16,
-            sub2: feature_index(Role::Rook, color, to, king_sq, perspective) as u16,
-            add1: feature_index(Role::King, color, king_to, king_sq, perspective) as u16,
-            add2: feature_index(Role::Rook, color, rook_to, king_sq, perspective) as u16,
+            sub1: feature_index_for::<K>(Role::King, color, from, king_sq, perspective) as u16,
+            sub2: feature_index_for::<K>(Role::Rook, color, to, king_sq, perspective) as u16,
+            add1: feature_index_for::<K>(Role::King, color, king_to, king_sq, perspective) as u16,
+            add2: feature_index_for::<K>(Role::Rook, color, rook_to, king_sq, perspective) as u16,
         }
     } else if mv.is_en_passant() {
         let cap_sq = Square::from_coords(to.file(), from.rank());
         PerspectiveDelta::SubSubAdd {
-            sub1: feature_index(Role::Pawn, color, from, king_sq, perspective) as u16,
-            sub2: feature_index(Role::Pawn, !color, cap_sq, king_sq, perspective) as u16,
-            add: feature_index(Role::Pawn, color, to, king_sq, perspective) as u16,
+            sub1: feature_index_for::<K>(Role::Pawn, color, from, king_sq, perspective) as u16,
+            sub2: feature_index_for::<K>(Role::Pawn, !color, cap_sq, king_sq, perspective) as u16,
+            add: feature_index_for::<K>(Role::Pawn, color, to, king_sq, perspective) as u16,
         }
     } else {
         let role = pos.moved_role(mv);
         let new_role = mv.promotion_role().unwrap_or(role);
-        let sub1 = feature_index(role, color, from, king_sq, perspective) as u16;
-        let add = feature_index(new_role, color, to, king_sq, perspective) as u16;
+        let sub1 = feature_index_for::<K>(role, color, from, king_sq, perspective) as u16;
+        let add = feature_index_for::<K>(new_role, color, to, king_sq, perspective) as u16;
         if let Some(cap_role) = pos.captured_role(mv) {
-            let sub2 = feature_index(cap_role, !color, to, king_sq, perspective) as u16;
+            let sub2 = feature_index_for::<K>(cap_role, !color, to, king_sq, perspective) as u16;
             PerspectiveDelta::SubSubAdd { sub1, sub2, add }
         } else {
             PerspectiveDelta::SubAdd { sub: sub1, add }
@@ -897,11 +1181,11 @@ fn compute_perspective_delta_fast(
 }
 
 #[inline]
-fn apply_perspective_delta(
-    dst: &mut [i16; HIDDEN_SIZE],
-    src: &[i16; HIDDEN_SIZE],
+fn apply_perspective_delta<const H: usize>(
+    dst: &mut [i16; H],
+    src: &[i16; H],
     delta: PerspectiveDelta,
-    ft_weights: &[[i16; HIDDEN_SIZE]],
+    ft_weights: &[[i16; H]],
 ) {
     match delta {
         PerspectiveDelta::None => {}
@@ -946,28 +1230,36 @@ fn apply_perspective_delta(
 
 /// Lazy incremental NNUE accumulator stack with Finny tables for alpha-beta search.
 ///
-/// Deferring fused SIMD updates until [`evaluate`](Self::evaluate) is called
-/// ensures beta cut-nodes pay zero SIMD work, null moves reuse their parent's
-/// accumulator slot via O(1) index indirection with zero copying, and king-bucket
-/// or horizontal-mirror transitions refresh incrementally via the heap-allocated
-/// Finny table cache (persisted across [`reset`](Self::reset) calls).
+/// Deferring fused SIMD updates until evaluation ensures beta cut-nodes pay zero
+/// SIMD work, null moves reuse their parent's accumulator slot via O(1) index
+/// indirection with zero copying, and king-bucket or horizontal-mirror transitions
+/// refresh incrementally via the heap-allocated Finny table cache (persisted across
+/// resets).
 #[derive(Clone, Debug)]
-pub struct AccumulatorStack {
-    accs: Box<[Accumulator]>,
+pub struct GenericAccumulatorStack<const K: usize, const H: usize, const PAIRWISE: bool> {
+    accs: Box<[GenericAccumulator<K, H, PAIRWISE>]>,
     plies: Box<[PlyMeta]>,
-    finny: Box<FinnyTable>,
+    finny: FinnyTable<K, H>,
     ply: usize,
 }
 
-impl AccumulatorStack {
-    /// Create a new accumulator stack initialized to `pos` at ply 0.
+/// Lazy incremental accumulator stack for NNUE v2 (`8` buckets, `H = 512`).
+pub type AccumulatorStackV2 = GenericAccumulatorStack<V2_NUM_KING_BUCKETS, V2_HIDDEN_SIZE, false>;
+
+/// Lazy incremental accumulator stack for NNUE v3 (`12` buckets, `H = 1024`).
+pub type AccumulatorStackV3 = GenericAccumulatorStack<V3_NUM_KING_BUCKETS, V3_HIDDEN_SIZE, true>;
+
+/// Active lazy incremental accumulator stack matching the embedded `net.bin`.
+pub type AccumulatorStack = GenericAccumulatorStack<NUM_KING_BUCKETS, HIDDEN_SIZE, IS_V3_NET>;
+
+impl<const K: usize, const H: usize, const PAIRWISE: bool> GenericAccumulatorStack<K, H, PAIRWISE> {
+    /// Create a new accumulator stack initialized to `pos` at ply 0 using explicit `weights`.
     #[must_use]
-    pub fn new(pos: &Chess) -> Self {
-        let w = &*WEIGHTS;
+    pub fn new_with_weights(pos: &Chess, weights: &GenericWeights<K, H, PAIRWISE>) -> Self {
         let accs = vec![
-            Accumulator {
-                white: [0; HIDDEN_SIZE],
-                black: [0; HIDDEN_SIZE],
+            GenericAccumulator {
+                white: [0; H],
+                black: [0; H],
                 white_king: Square::E1,
                 black_king: Square::E8,
                 piece_count: 0,
@@ -976,7 +1268,7 @@ impl AccumulatorStack {
         ]
         .into_boxed_slice();
         let plies = vec![PlyMeta::default(); STACK_CAPACITY].into_boxed_slice();
-        let finny = FinnyTable::new(&w.ft_biases);
+        let finny = FinnyTable::new(&weights.ft_biases);
 
         let mut stack = Self {
             accs,
@@ -984,23 +1276,32 @@ impl AccumulatorStack {
             finny,
             ply: 0,
         };
-        stack.reset(pos);
+        stack.reset_with_weights(pos, weights);
         stack
     }
 
-    /// Reset the stack to ply 0 and refresh the root accumulator for `pos`,
+    /// Reset the stack to ply 0 and refresh the root accumulator for `pos` using `weights`,
     /// reusing the warm Finny table cache across moves.
-    pub fn reset(&mut self, pos: &Chess) {
+    pub fn reset_with_weights(&mut self, pos: &Chess, weights: &GenericWeights<K, H, PAIRWISE>) {
         self.ply = 0;
         let board = pos.board();
         let w_king = board.king_of(Color::White).unwrap_or(Square::E1);
         let b_king = board.king_of(Color::Black).unwrap_or(Square::E8);
-        let w = &*WEIGHTS;
 
-        self.finny
-            .refresh_perspective(board, Color::White, w_king, w, &mut self.accs[0].white);
-        self.finny
-            .refresh_perspective(board, Color::Black, b_king, w, &mut self.accs[0].black);
+        self.finny.refresh_perspective(
+            board,
+            Color::White,
+            w_king,
+            weights,
+            &mut self.accs[0].white,
+        );
+        self.finny.refresh_perspective(
+            board,
+            Color::Black,
+            b_king,
+            weights,
+            &mut self.accs[0].black,
+        );
         self.accs[0].white_king = w_king;
         self.accs[0].black_king = b_king;
         self.accs[0].piece_count = board.occupied().count() as u8;
@@ -1014,14 +1315,16 @@ impl AccumulatorStack {
         };
     }
 
-    /// Create a new accumulator stack initialized to a [`FastPos`] at ply 0.
+    /// Create a new accumulator stack initialized to a [`FastPos`] at ply 0 using `weights`.
     #[must_use]
-    pub(crate) fn new_fast(pos: &FastPos) -> Self {
-        let w = &*WEIGHTS;
+    pub(crate) fn new_fast_with_weights(
+        pos: &FastPos,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) -> Self {
         let accs = vec![
-            Accumulator {
-                white: [0; HIDDEN_SIZE],
-                black: [0; HIDDEN_SIZE],
+            GenericAccumulator {
+                white: [0; H],
+                black: [0; H],
                 white_king: Square::E1,
                 black_king: Square::E8,
                 piece_count: 0,
@@ -1030,7 +1333,7 @@ impl AccumulatorStack {
         ]
         .into_boxed_slice();
         let plies = vec![PlyMeta::default(); STACK_CAPACITY].into_boxed_slice();
-        let finny = FinnyTable::new(&w.ft_biases);
+        let finny = FinnyTable::new(&weights.ft_biases);
 
         let mut stack = Self {
             accs,
@@ -1038,21 +1341,34 @@ impl AccumulatorStack {
             finny,
             ply: 0,
         };
-        stack.reset_fast(pos);
+        stack.reset_fast_with_weights(pos, weights);
         stack
     }
 
-    /// Reset the stack to ply 0 from `pos`, reusing the warm Finny table cache.
-    pub(crate) fn reset_fast(&mut self, pos: &FastPos) {
+    /// Reset the stack to ply 0 from `pos` using `weights`, reusing the warm Finny table cache.
+    pub(crate) fn reset_fast_with_weights(
+        &mut self,
+        pos: &FastPos,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) {
         self.ply = 0;
         let w_king = pos.king_of(Color::White).unwrap_or(Square::E1);
         let b_king = pos.king_of(Color::Black).unwrap_or(Square::E8);
-        let w = &*WEIGHTS;
 
-        self.finny
-            .refresh_perspective_fast(pos, Color::White, w_king, w, &mut self.accs[0].white);
-        self.finny
-            .refresh_perspective_fast(pos, Color::Black, b_king, w, &mut self.accs[0].black);
+        self.finny.refresh_perspective_fast(
+            pos,
+            Color::White,
+            w_king,
+            weights,
+            &mut self.accs[0].white,
+        );
+        self.finny.refresh_perspective_fast(
+            pos,
+            Color::Black,
+            b_king,
+            weights,
+            &mut self.accs[0].black,
+        );
         self.accs[0].white_king = w_king;
         self.accs[0].black_king = b_king;
         self.accs[0].piece_count = pos.piece_count() as u8;
@@ -1093,19 +1409,22 @@ impl AccumulatorStack {
 
             let mut needs_refresh = [false; 2];
             if king_sq[mover_idx] != parent.king_sq[mover_idx] {
-                needs_refresh[mover_idx] =
-                    perspective_king_changed(parent.king_sq[mover_idx], king_sq[mover_idx], color);
+                needs_refresh[mover_idx] = perspective_king_changed::<K>(
+                    parent.king_sq[mover_idx],
+                    king_sq[mover_idx],
+                    color,
+                );
             }
 
             let w_delta = if needs_refresh[0] {
                 PerspectiveDelta::None
             } else {
-                compute_perspective_delta_fast(prev_pos, mv, king_sq[0], Color::White)
+                compute_perspective_delta_fast::<K>(prev_pos, mv, king_sq[0], Color::White)
             };
             let b_delta = if needs_refresh[1] {
                 PerspectiveDelta::None
             } else {
-                compute_perspective_delta_fast(prev_pos, mv, king_sq[1], Color::Black)
+                compute_perspective_delta_fast::<K>(prev_pos, mv, king_sq[1], Color::Black)
             };
 
             self.plies[self.ply] = PlyMeta {
@@ -1159,19 +1478,22 @@ impl AccumulatorStack {
 
             let mut needs_refresh = [false; 2];
             if king_sq[mover_idx] != parent.king_sq[mover_idx] {
-                needs_refresh[mover_idx] =
-                    perspective_king_changed(parent.king_sq[mover_idx], king_sq[mover_idx], color);
+                needs_refresh[mover_idx] = perspective_king_changed::<K>(
+                    parent.king_sq[mover_idx],
+                    king_sq[mover_idx],
+                    color,
+                );
             }
 
             let w_delta = if needs_refresh[0] {
                 PerspectiveDelta::None
             } else {
-                compute_perspective_delta(color, mv, king_sq[0], Color::White)
+                compute_perspective_delta::<K>(color, mv, king_sq[0], Color::White)
             };
             let b_delta = if needs_refresh[1] {
                 PerspectiveDelta::None
             } else {
-                compute_perspective_delta(color, mv, king_sq[1], Color::Black)
+                compute_perspective_delta::<K>(color, mv, king_sq[1], Color::Black)
             };
 
             self.plies[self.ply] = PlyMeta {
@@ -1210,71 +1532,85 @@ impl AccumulatorStack {
         }
     }
 
-    /// Evaluate the current position with endgame draw scaling applied,
-    /// without 50-move (`halfmoves`) dampening.
-    ///
-    /// Invariant to `pos.halfmoves()` and therefore safe to cache in the
-    /// transposition table.
+    /// Evaluate the current position using explicit `weights`, with endgame draw scaling
+    /// applied and without 50-move (`halfmoves`) dampening.
     #[must_use]
     #[inline]
-    pub(crate) fn evaluate_raw(&mut self, pos: &Chess) -> i32 {
+    pub fn evaluate_raw_with_weights(
+        &mut self,
+        pos: &Chess,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) -> i32 {
         if is_insufficient_material(pos) {
             return 0;
         }
         let raw = if self.ply >= STACK_CAPACITY {
-            evaluate(pos)
+            weights.evaluate(pos)
         } else {
             let dirty = self.plies[self.ply].dirty;
             if dirty[0] {
-                self.materialize_perspective(pos, 0);
+                self.materialize_perspective(pos, 0, weights);
             }
             if dirty[1] {
-                self.materialize_perspective(pos, 1);
+                self.materialize_perspective(pos, 1, weights);
             }
             let acc_idx = usize::from(self.plies[self.ply].acc_idx);
             let bucket = output_bucket(pos.board().occupied().count());
-            self.accs[acc_idx].evaluate_bucket(pos.turn(), bucket)
+            self.accs[acc_idx].evaluate_with_weights(weights, pos.turn(), bucket)
         };
         adjust_endgame(pos, raw)
     }
 
-    /// Evaluate a [`FastPos`] with endgame draw scaling applied, without 50-move dampening.
+    /// Evaluate a [`FastPos`] using explicit `weights`, with endgame draw scaling applied
+    /// and without 50-move dampening.
     #[must_use]
     #[inline]
-    pub(crate) fn evaluate_raw_fast(&mut self, pos: &FastPos) -> i32 {
+    pub(crate) fn evaluate_raw_fast_with_weights(
+        &mut self,
+        pos: &FastPos,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) -> i32 {
         if pos.is_insufficient_material() {
             return 0;
         }
         let raw = if self.ply >= STACK_CAPACITY {
-            evaluate_fast(pos)
+            weights.evaluate_fast(pos)
         } else {
             let dirty = self.plies[self.ply].dirty;
             if dirty[0] {
-                self.materialize_perspective_fast(pos, 0);
+                self.materialize_perspective_fast(pos, 0, weights);
             }
             if dirty[1] {
-                self.materialize_perspective_fast(pos, 1);
+                self.materialize_perspective_fast(pos, 1, weights);
             }
             let acc_idx = usize::from(self.plies[self.ply].acc_idx);
             let bucket = output_bucket(pos.piece_count());
-            self.accs[acc_idx].evaluate_bucket(pos.turn(), bucket)
+            self.accs[acc_idx].evaluate_with_weights(weights, pos.turn(), bucket)
         };
         adjust_endgame_fast(pos, raw)
     }
 
-    /// Evaluate the current position in centipawns from `pos.turn()`, matching
-    /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
-    ///
-    /// Short-circuits insufficient-material draws to `0`, materializes only dirty
-    /// ancestor plies (or refreshes via the Finny table on king-bucket/mirror changes),
-    /// applies endgame draw scaling and 50-move dampening, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
+    /// Evaluate the current position using explicit `weights`, including endgame draw
+    /// scaling and 50-move dampening.
     #[must_use]
     #[inline]
-    pub fn evaluate(&mut self, pos: &Chess) -> i32 {
-        apply_rule50_dampening(self.evaluate_raw(pos), pos.halfmoves())
+    pub fn evaluate_with_weights(
+        &mut self,
+        pos: &Chess,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) -> i32 {
+        apply_rule50_dampening(
+            self.evaluate_raw_with_weights(pos, weights),
+            pos.halfmoves(),
+        )
     }
 
-    fn materialize_perspective(&mut self, pos: &Chess, persp_idx: usize) {
+    fn materialize_perspective(
+        &mut self,
+        pos: &Chess,
+        persp_idx: usize,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) {
         let cur = self.ply;
         // Ply 0 is always clean, so first_dirty >= 1.
         let mut first_dirty = cur;
@@ -1286,8 +1622,6 @@ impl AccumulatorStack {
                 requires_refresh = true;
             }
         }
-
-        let w = &*WEIGHTS;
 
         if requires_refresh {
             let perspective = if persp_idx == 0 {
@@ -1307,7 +1641,7 @@ impl AccumulatorStack {
                 &mut self.accs[acc_idx].black
             };
             self.finny
-                .refresh_perspective(pos.board(), perspective, king_sq, w, dst);
+                .refresh_perspective(pos.board(), perspective, king_sq, weights, dst);
 
             // Mark cur clean plus any contiguous preceding null-move chain sharing `acc_idx`.
             let mut p = cur;
@@ -1339,13 +1673,18 @@ impl AccumulatorStack {
                     right[0].black_king = meta.king_sq[1];
                     (&left[src_idx].black, &mut right[0].black)
                 };
-                apply_perspective_delta(dst_slice, src_slice, delta, &w.ft_weights);
+                apply_perspective_delta(dst_slice, src_slice, delta, &weights.ft_weights);
             }
             self.plies[p].dirty[persp_idx] = false;
         }
     }
 
-    fn materialize_perspective_fast(&mut self, pos: &FastPos, persp_idx: usize) {
+    fn materialize_perspective_fast(
+        &mut self,
+        pos: &FastPos,
+        persp_idx: usize,
+        weights: &GenericWeights<K, H, PAIRWISE>,
+    ) {
         let cur = self.ply;
         let mut first_dirty = cur;
         let mut requires_refresh = self.plies[cur].needs_refresh[persp_idx];
@@ -1356,8 +1695,6 @@ impl AccumulatorStack {
                 requires_refresh = true;
             }
         }
-
-        let w = &*WEIGHTS;
 
         if requires_refresh {
             let perspective = if persp_idx == 0 {
@@ -1377,7 +1714,7 @@ impl AccumulatorStack {
                 &mut self.accs[acc_idx].black
             };
             self.finny
-                .refresh_perspective_fast(pos, perspective, king_sq, w, dst);
+                .refresh_perspective_fast(pos, perspective, king_sq, weights, dst);
 
             let mut p = cur;
             loop {
@@ -1408,10 +1745,65 @@ impl AccumulatorStack {
                     right[0].black_king = meta.king_sq[1];
                     (&left[src_idx].black, &mut right[0].black)
                 };
-                apply_perspective_delta(dst_slice, src_slice, delta, &w.ft_weights);
+                apply_perspective_delta(dst_slice, src_slice, delta, &weights.ft_weights);
             }
             self.plies[p].dirty[persp_idx] = false;
         }
+    }
+}
+
+impl AccumulatorStack {
+    /// Create a new accumulator stack initialized to `pos` at ply 0.
+    #[must_use]
+    pub fn new(pos: &Chess) -> Self {
+        Self::new_with_weights(pos, &WEIGHTS)
+    }
+
+    /// Reset the stack to ply 0 and refresh the root accumulator for `pos`,
+    /// reusing the warm Finny table cache across moves.
+    pub fn reset(&mut self, pos: &Chess) {
+        self.reset_with_weights(pos, &WEIGHTS);
+    }
+
+    /// Create a new accumulator stack initialized to a [`FastPos`] at ply 0.
+    #[must_use]
+    pub(crate) fn new_fast(pos: &FastPos) -> Self {
+        Self::new_fast_with_weights(pos, &WEIGHTS)
+    }
+
+    /// Reset the stack to ply 0 from `pos`, reusing the warm Finny table cache.
+    pub(crate) fn reset_fast(&mut self, pos: &FastPos) {
+        self.reset_fast_with_weights(pos, &WEIGHTS);
+    }
+
+    /// Evaluate the current position with endgame draw scaling applied,
+    /// without 50-move (`halfmoves`) dampening.
+    ///
+    /// Invariant to `pos.halfmoves()` and therefore safe to cache in the
+    /// transposition table.
+    #[must_use]
+    #[inline]
+    pub(crate) fn evaluate_raw(&mut self, pos: &Chess) -> i32 {
+        self.evaluate_raw_with_weights(pos, &WEIGHTS)
+    }
+
+    /// Evaluate a [`FastPos`] with endgame draw scaling applied, without 50-move dampening.
+    #[must_use]
+    #[inline]
+    pub(crate) fn evaluate_raw_fast(&mut self, pos: &FastPos) -> i32 {
+        self.evaluate_raw_fast_with_weights(pos, &WEIGHTS)
+    }
+
+    /// Evaluate the current position in centipawns from `pos.turn()`, matching
+    /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
+    ///
+    /// Short-circuits insufficient-material draws to `0`, materializes only dirty
+    /// ancestor plies (or refreshes via the Finny table on king-bucket/mirror changes),
+    /// applies endgame draw scaling and 50-move dampening, and clamps to `[-MAX_EVAL, MAX_EVAL]`.
+    #[must_use]
+    #[inline]
+    pub fn evaluate(&mut self, pos: &Chess) -> i32 {
+        apply_rule50_dampening(self.evaluate_raw(pos), pos.halfmoves())
     }
 }
 
@@ -1420,14 +1812,72 @@ mod tests {
     use super::*;
     use crate::engine::eval::{EvalKind, Evaluator};
 
+    fn make_synthetic_v3_weights(wide_l1w: bool) -> NnueWeightsV3 {
+        let mut ft_weights = vec![[0i16; V3_HIDDEN_SIZE]; V3_TOTAL_INPUTS].into_boxed_slice();
+        for (f, row) in ft_weights.iter_mut().enumerate() {
+            for (h, slot) in row.iter_mut().enumerate() {
+                *slot = (((f * 19 + h * 7) % 101) as i16) - 50;
+            }
+        }
+        let ft_biases: [i16; V3_HIDDEN_SIZE] =
+            std::array::from_fn(|h| 80 + ((h % 37) as i16 - 18) * 3);
+        let mut out_weights = [[0i16; OUT_INPUT_SIZE]; OUTPUT_BUCKETS];
+        for (ob, bucket) in out_weights.iter_mut().enumerate() {
+            for (j, slot) in bucket.iter_mut().enumerate() {
+                *slot = (((ob * 53 + j * 17) % 241) as i16) - 120;
+            }
+        }
+        if wide_l1w {
+            out_weights[0][0] = 300;
+            out_weights[7][1023] = -300;
+        }
+        let out_bias: [i32; OUTPUT_BUCKETS] =
+            std::array::from_fn(|ob| (ob as i32 - 3) * 1500 + 250);
+        let l1w_fits_i16 = out_weights
+            .iter()
+            .all(|bucket| simd::weights_fit_fast(bucket));
+
+        NnueWeightsV3 {
+            ft_weights,
+            ft_biases,
+            out_weights,
+            out_bias,
+            l1w_fits_i16,
+        }
+    }
+
     #[test]
     fn alignment_and_layout_constants() {
         assert_eq!(align_of::<NnueWeights>(), 64);
+        assert_eq!(align_of::<NnueWeightsV2>(), 64);
+        assert_eq!(align_of::<NnueWeightsV3>(), 64);
         assert_eq!(align_of::<Accumulator>(), 64);
-        assert_eq!(align_of::<FinnyEntry>(), 64);
-        assert_eq!(TOTAL_INPUTS, 768 * 8);
+        assert_eq!(align_of::<AccumulatorV2>(), 64);
+        assert_eq!(align_of::<AccumulatorV3>(), 64);
+        assert_eq!(align_of::<FinnyEntry<V2_HIDDEN_SIZE>>(), 64);
+        assert_eq!(align_of::<FinnyEntry<V3_HIDDEN_SIZE>>(), 64);
+
+        assert_eq!(V2_TOTAL_INPUTS, 768 * 8);
         assert_eq!(V2_PAYLOAD_BYTES, 6_308_896);
         assert_eq!(V2_PADDED_BYTES, 6_308_928);
+        assert_eq!(NnueWeightsV2::PAYLOAD_BYTES, V2_PAYLOAD_BYTES);
+        assert_eq!(NnueWeightsV2::PADDED_BYTES, V2_PADDED_BYTES);
+
+        assert_eq!(V3_TOTAL_INPUTS, 768 * 12);
+        assert_eq!(V3_PAIRWISE_SIZE, 512);
+        assert_eq!(V3_PAYLOAD_BYTES, 18_892_832);
+        assert_eq!(V3_PADDED_BYTES, 18_892_864);
+        assert_eq!(V3_NET_BYTES, 18_892_864);
+        assert_eq!(NnueWeightsV3::PAYLOAD_BYTES, V3_PAYLOAD_BYTES);
+        assert_eq!(NnueWeightsV3::PADDED_BYTES, V3_PADDED_BYTES);
+
+        if IS_V3_NET {
+            assert_eq!(NUM_KING_BUCKETS, 12);
+            assert_eq!(HIDDEN_SIZE, 1024);
+        } else {
+            assert_eq!(NUM_KING_BUCKETS, 8);
+            assert_eq!(HIDDEN_SIZE, 512);
+        }
         assert!(default_weights().l1w_fits_i16());
     }
 
@@ -1651,7 +2101,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_and_safe_screlu_pair_dispatch_match_bit_for_bit() {
+    fn fast_and_safe_pair_dispatch_match_bit_for_bit() {
         let pos = Chess::default();
         let fast_w = default_weights().clone();
         assert!(fast_w.l1w_fits_i16());
@@ -1669,5 +2119,54 @@ mod tests {
         };
         let after_e4 = pos.play(&e4).unwrap();
         assert_eq!(fast_w.evaluate(&after_e4), safe_w.evaluate(&after_e4));
+    }
+
+    #[test]
+    fn v3_fast_safe_and_fastpos_stack_match_bit_for_bit() {
+        let fast_w = make_synthetic_v3_weights(false);
+        assert!(fast_w.l1w_fits_i16());
+
+        let mut safe_w = fast_w.clone();
+        safe_w.l1w_fits_i16 = false;
+
+        let wide_w = make_synthetic_v3_weights(true);
+        assert!(!wide_w.l1w_fits_i16());
+
+        let start = Chess::default();
+        let start_fast = FastPos::from_chess(&start);
+        assert_eq!(fast_w.evaluate(&start), safe_w.evaluate(&start));
+        assert_eq!(fast_w.evaluate(&start), fast_w.evaluate_fast(&start_fast));
+
+        let mut stack_v3 = AccumulatorStackV3::new_fast_with_weights(&start_fast, &fast_w);
+        assert_eq!(
+            stack_v3.evaluate_raw_fast_with_weights(&start_fast, &fast_w),
+            adjust_endgame_fast(&start_fast, fast_w.evaluate_fast(&start_fast)),
+        );
+
+        // Verify wide (>128) output weights still evaluate cleanly on the safe i64 path.
+        let wide_fast = wide_w.evaluate_fast(&start_fast);
+        assert_eq!(wide_w.evaluate(&start), wide_fast);
+
+        // Exercise a FastPos move + unmake sequence including castling on v3 Finny stack.
+        use crate::engine::board::FastMoveList;
+        use shakmaty::{CastlingMode, fen::Fen};
+        let root: Chess = "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let mut fp = FastPos::from_chess(&root);
+        stack_v3.reset_fast_with_weights(&fp, &fast_w);
+        let mut moves = FastMoveList::new();
+        fp.generate_legal_moves(&mut moves);
+        for &mv in moves.as_slice() {
+            stack_v3.push_move_fast(&fp, mv);
+            fp.make_move(mv);
+            let inc = stack_v3.evaluate_raw_fast_with_weights(&fp, &fast_w);
+            let full = adjust_endgame_fast(&fp, fast_w.evaluate_fast(&fp));
+            assert_eq!(inc, full, "v3 FastPos Finny stack mismatch on move {mv:?}");
+            fp.unmake_move(mv);
+            stack_v3.pop();
+        }
     }
 }

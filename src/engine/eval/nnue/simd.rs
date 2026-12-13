@@ -9,6 +9,8 @@
 //! - Fast `vpmaddwd` / `vmlal_s16` `SCReLU` dot products (`screlu_dot_fast`, `screlu_dot_pair_fast`)
 //!   for quantized output weights satisfying `|w| <= MAX_FAST_WEIGHT` (`128`), keeping separate `i32`
 //!   accumulators per perspective and widening to `i64` before horizontal reduction
+//! - Overflow-free and fast `vpmaddwd` / `vmlal_s16` split-half `CReLU` `PairwiseMul` dot products
+//!   (`pairwise_dot`, `pairwise_dot_fast`, `pairwise_dot_pair`, `pairwise_dot_pair_fast`) for NNUE v3
 //!
 //! Automatically selects the best available instruction set (with compile-time fast paths
 //! when target features are enabled via `-C target-cpu=...`):
@@ -16,7 +18,7 @@
 //! - `aarch64`: NEON (always available on `AArch64`)
 //! - Other: scalar fallback
 
-use super::{HIDDEN_SIZE, QA};
+use super::QA;
 
 /// Maximum absolute output-layer weight supported by [`screlu_dot_fast`] and
 /// [`screlu_dot_pair_fast`].
@@ -101,10 +103,10 @@ macro_rules! dispatch_x86 {
 
 /// Compute `dst = biases + sum_{f in features} ft_weights[f]` (wrapping `i16`).
 #[inline]
-pub fn accumulate_features(
-    dst: &mut [i16; HIDDEN_SIZE],
-    biases: &[i16; HIDDEN_SIZE],
-    ft_weights: &[[i16; HIDDEN_SIZE]],
+pub fn accumulate_features<const H: usize>(
+    dst: &mut [i16; H],
+    biases: &[i16; H],
+    ft_weights: &[[i16; H]],
     features: &[usize],
 ) {
     #[cfg(target_arch = "x86_64")]
@@ -411,18 +413,152 @@ pub fn screlu_dot_pair_fast(
     scalar::screlu_dot_pair_fast(us_acc, them_acc, us_weights, them_weights)
 }
 
+/// Overflow-free split-half `CReLU` `PairwiseMul` dot product:
+/// `sum_{i=0..half} clamp(acc[i], 0, QA) * clamp(acc[i + half], 0, QA) * weights[i]` in `i64`.
+///
+/// Safe for arbitrary `i16::MIN..=i16::MAX` weights and arbitrary slice lengths.
+/// The result is at scale `QA^2 * QB`.
+///
+/// # Panics
+/// Panics if `acc.len() != weights.len() * 2`.
+#[allow(dead_code)]
+#[must_use]
+#[inline]
+pub fn pairwise_dot(acc: &[i16], weights: &[i16]) -> i64 {
+    assert_eq!(acc.len(), weights.len() * 2);
+
+    #[cfg(target_arch = "x86_64")]
+    dispatch_x86!(pairwise_dot(acc, weights));
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and slice lengths asserted.
+        unsafe { neon::pairwise_dot(acc, weights) }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    scalar::pairwise_dot(acc, weights)
+}
+
+/// Fast `vpmaddwd` / `vmlal_s16` split-half `CReLU` `PairwiseMul` dot product:
+/// `sum_{i=0..half} clamp(acc[i], 0, QA) * clamp(acc[i + half], 0, QA) * weights[i]` in `i64`.
+///
+/// # Precondition
+/// Every element of `weights` MUST satisfy `|w| <= MAX_FAST_WEIGHT` (`128`), verified once
+/// at load time via [`weights_fit_fast`]. Overflow-free for arbitrary slice lengths.
+///
+/// # Panics
+/// Panics if `acc.len() != weights.len() * 2`.
+#[allow(dead_code)]
+#[must_use]
+#[inline]
+pub fn pairwise_dot_fast(acc: &[i16], weights: &[i16]) -> i64 {
+    assert_eq!(acc.len(), weights.len() * 2);
+    debug_assert!(
+        weights_fit_fast(weights),
+        "pairwise_dot_fast requires all weights within [-{MAX_FAST_WEIGHT}, {MAX_FAST_WEIGHT}]",
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    dispatch_x86!(pairwise_dot_fast(acc, weights));
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and slice lengths asserted.
+        unsafe { neon::pairwise_dot_fast(acc, weights) }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    scalar::pairwise_dot(acc, weights)
+}
+
+/// Dual-perspective overflow-free split-half `CReLU` `PairwiseMul` dot product:
+/// `pairwise_dot(us_acc, us_weights) + pairwise_dot(them_acc, them_weights)` in `i64`.
+///
+/// Safe for arbitrary `i16::MIN..=i16::MAX` weights. For quantized networks verified
+/// with [`weights_fit_fast`], prefer [`pairwise_dot_pair_fast`].
+///
+/// # Panics
+/// Panics if `us_acc.len() != them_acc.len()`, `us_weights.len() != them_weights.len()`,
+/// or `us_acc.len() != us_weights.len() * 2`.
+#[allow(dead_code)]
+#[must_use]
+#[inline]
+pub fn pairwise_dot_pair(
+    us_acc: &[i16],
+    them_acc: &[i16],
+    us_weights: &[i16],
+    them_weights: &[i16],
+) -> i64 {
+    assert_eq!(us_acc.len(), them_acc.len());
+    assert_eq!(us_weights.len(), them_weights.len());
+    assert_eq!(us_acc.len(), us_weights.len() * 2);
+    pairwise_dot(us_acc, us_weights) + pairwise_dot(them_acc, them_weights)
+}
+
+/// Fused dual-perspective fast `vpmaddwd` / `vmlal_s16` split-half `CReLU` `PairwiseMul`
+/// dot product:
+/// `sum_{i=0..half} (clamp(us[i], 0, QA) * clamp(us[i + half], 0, QA) * us_w[i]`
+/// `               + clamp(them[i], 0, QA) * clamp(them[i + half], 0, QA) * them_w[i])` in `i64`.
+///
+/// Uses the exact overflow-safe `i16` intermediate `(clamp(a, 0, QA) * w) * clamp(b, 0, QA)`
+/// (`|clamp(a, 0, QA) * w| <= 255 * 128 = 32,640 <= i16::MAX`) accumulated via `vpmaddwd` /
+/// `vmlal_s16` into separate per-perspective `i32` accumulators with periodic `i64` widening.
+///
+/// # Precondition
+/// Every element of `us_weights` and `them_weights` MUST satisfy
+/// `|w| <= MAX_FAST_WEIGHT` (`128`), verified once at load time via [`weights_fit_fast`].
+///
+/// # Panics
+/// Panics if `us_acc.len() != them_acc.len()`, `us_weights.len() != them_weights.len()`,
+/// or `us_acc.len() != us_weights.len() * 2`.
+#[allow(dead_code)]
+#[must_use]
+#[inline]
+pub fn pairwise_dot_pair_fast(
+    us_acc: &[i16],
+    them_acc: &[i16],
+    us_weights: &[i16],
+    them_weights: &[i16],
+) -> i64 {
+    assert_eq!(us_acc.len(), them_acc.len());
+    assert_eq!(us_weights.len(), them_weights.len());
+    assert_eq!(us_acc.len(), us_weights.len() * 2);
+    debug_assert!(
+        weights_fit_fast(us_weights) && weights_fit_fast(them_weights),
+        "pairwise_dot_pair_fast requires all weights within [-{MAX_FAST_WEIGHT}, {MAX_FAST_WEIGHT}]",
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    dispatch_x86!(pairwise_dot_pair_fast(
+        us_acc,
+        them_acc,
+        us_weights,
+        them_weights
+    ));
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is always available on AArch64 and slice lengths asserted.
+        unsafe { neon::pairwise_dot_pair_fast(us_acc, them_acc, us_weights, them_weights) }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    scalar::pairwise_dot_pair_fast(us_acc, them_acc, us_weights, them_weights)
+}
+
 #[cfg(any(
     all(target_arch = "x86_64", not(target_feature = "sse4.1")),
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     test
 ))]
 mod scalar {
-    use super::{HIDDEN_SIZE, QA};
+    use super::QA;
 
-    pub fn accumulate_features(
-        dst: &mut [i16; HIDDEN_SIZE],
-        biases: &[i16; HIDDEN_SIZE],
-        ft_weights: &[[i16; HIDDEN_SIZE]],
+    pub fn accumulate_features<const H: usize>(
+        dst: &mut [i16; H],
+        biases: &[i16; H],
+        ft_weights: &[[i16; H]],
         features: &[usize],
     ) {
         *dst = *biases;
@@ -525,6 +661,36 @@ mod scalar {
     ) -> i64 {
         screlu_dot(us_acc, us_weights) + screlu_dot(them_acc, them_weights)
     }
+
+    #[allow(dead_code)]
+    pub fn pairwise_dot(acc: &[i16], weights: &[i16]) -> i64 {
+        let half = weights.len();
+        let (lo, hi) = acc.split_at(half);
+        let mut sum = 0i64;
+        for i in 0..half {
+            let ca = i64::from(lo[i].clamp(0, QA));
+            let cb = i64::from(hi[i].clamp(0, QA));
+            sum += ca * cb * i64::from(weights[i]);
+        }
+        sum
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn pairwise_dot_fast(acc: &[i16], weights: &[i16]) -> i64 {
+        pairwise_dot(acc, weights)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn pairwise_dot_pair_fast(
+        us_acc: &[i16],
+        them_acc: &[i16],
+        us_weights: &[i16],
+        them_weights: &[i16],
+    ) -> i64 {
+        pairwise_dot(us_acc, us_weights) + pairwise_dot(them_acc, them_weights)
+    }
 }
 
 #[cfg(any(
@@ -540,21 +706,21 @@ mod sse41 {
         _mm_unpackhi_epi64, _mm_unpacklo_epi16,
     };
 
-    use super::{HIDDEN_SIZE, MAX_FAST_WEIGHT, QA};
+    use super::{MAX_FAST_WEIGHT, QA};
 
     #[target_feature(enable = "sse4.1")]
     #[inline]
-    pub unsafe fn accumulate_features(
-        dst: &mut [i16; HIDDEN_SIZE],
-        biases: &[i16; HIDDEN_SIZE],
-        ft_weights: &[[i16; HIDDEN_SIZE]],
+    pub unsafe fn accumulate_features<const H: usize>(
+        dst: &mut [i16; H],
+        biases: &[i16; H],
+        ft_weights: &[[i16; H]],
         features: &[usize],
     ) {
         const CHUNK: usize = 64; // 8 x 8 i16 lanes in 8 XMM registers
         let mut offset = 0;
 
-        while offset + CHUNK <= HIDDEN_SIZE {
-            // SAFETY: offset + 64 <= HIDDEN_SIZE; ft_weights[f] is bounds-checked.
+        while offset + CHUNK <= H {
+            // SAFETY: offset + 64 <= H; ft_weights[f] is bounds-checked.
             unsafe {
                 let b_ptr = biases.as_ptr().add(offset);
                 let mut r0 = _mm_loadu_si128(b_ptr.cast());
@@ -590,8 +756,8 @@ mod sse41 {
             }
             offset += CHUNK;
         }
-        while offset + 8 <= HIDDEN_SIZE {
-            // SAFETY: offset + 8 <= HIDDEN_SIZE; ft_weights[f] is bounds-checked.
+        while offset + 8 <= H {
+            // SAFETY: offset + 8 <= H; ft_weights[f] is bounds-checked.
             unsafe {
                 let mut r0 = _mm_loadu_si128(biases.as_ptr().add(offset).cast());
                 for &f in features {
@@ -604,7 +770,7 @@ mod sse41 {
             }
             offset += 8;
         }
-        while offset < HIDDEN_SIZE {
+        while offset < H {
             let mut v = biases[offset];
             for &f in features {
                 v = v.wrapping_add(ft_weights[f][offset]);
@@ -1303,6 +1469,269 @@ mod sse41 {
         total
     }
 
+    /// Overflow-free split-half `CReLU` `PairwiseMul` dot product accumulating into `i64` via `pmuldq`.
+    #[allow(dead_code)]
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
+    pub unsafe fn pairwise_dot(acc: &[i16], weights: &[i16]) -> i64 {
+        const { assert!(QA >= 0 && (QA as u32) * (QA as u32) <= u16::MAX as u32) };
+
+        let half = weights.len();
+        let lo_ptr = acc.as_ptr();
+        // SAFETY: caller ensures acc.len() == 2 * half.
+        let hi_ptr = unsafe { acc.as_ptr().add(half) };
+        let w_ptr = weights.as_ptr();
+
+        let mut sum0 = _mm_setzero_si128();
+        let mut sum1 = _mm_setzero_si128();
+        let mut sum2 = _mm_setzero_si128();
+        let mut sum3 = _mm_setzero_si128();
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA);
+
+        let mut i = 0;
+        while i + 8 <= half {
+            // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i + 8 <= half.
+            unsafe {
+                let a = _mm_loadu_si128(lo_ptr.add(i).cast());
+                let b = _mm_loadu_si128(hi_ptr.add(i).cast());
+                let w = _mm_loadu_si128(w_ptr.add(i).cast());
+                let ca = _mm_min_epi16(_mm_max_epi16(a, zero), qa);
+                let cb = _mm_min_epi16(_mm_max_epi16(b, zero), qa);
+
+                // ca, cb in [0, QA], so ca * cb fits exactly in u16 (<= 65025).
+                let prod = _mm_mullo_epi16(ca, cb);
+                let w_sign = _mm_srai_epi16(w, 15);
+
+                let prod_lo = _mm_unpacklo_epi16(prod, zero);
+                let w_lo = _mm_unpacklo_epi16(w, w_sign);
+                sum0 = _mm_add_epi64(sum0, _mm_mul_epi32(prod_lo, w_lo));
+                sum1 = _mm_add_epi64(
+                    sum1,
+                    _mm_mul_epi32(_mm_srli_epi64(prod_lo, 32), _mm_srli_epi64(w_lo, 32)),
+                );
+
+                let prod_hi = _mm_unpackhi_epi16(prod, zero);
+                let w_hi = _mm_unpackhi_epi16(w, w_sign);
+                sum2 = _mm_add_epi64(sum2, _mm_mul_epi32(prod_hi, w_hi));
+                sum3 = _mm_add_epi64(
+                    sum3,
+                    _mm_mul_epi32(_mm_srli_epi64(prod_hi, 32), _mm_srli_epi64(w_hi, 32)),
+                );
+            }
+            i += 8;
+        }
+
+        let sum = _mm_add_epi64(_mm_add_epi64(sum0, sum1), _mm_add_epi64(sum2, sum3));
+        let mut result = hsum_epi64(sum);
+
+        while i < half {
+            // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i < half.
+            let (a, b, w) = unsafe {
+                (
+                    *acc.get_unchecked(i),
+                    *acc.get_unchecked(half + i),
+                    *weights.get_unchecked(i),
+                )
+            };
+            result += i64::from(a.clamp(0, QA)) * i64::from(b.clamp(0, QA)) * i64::from(w);
+            i += 1;
+        }
+        result
+    }
+
+    /// Fast `pmaddwd` split-half `CReLU` `PairwiseMul` dot product for `|w| <= MAX_FAST_WEIGHT`.
+    #[allow(dead_code)]
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
+    pub unsafe fn pairwise_dot_fast(acc: &[i16], weights: &[i16]) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        // 2 XMM accumulators = 8 i32 lanes -> 1024 / 8 = 128 pairs/lane (<= 1.07e9 < i32::MAX).
+        const BLOCK: usize = 1024;
+
+        let half = weights.len();
+        let lo_ptr = acc.as_ptr();
+        // SAFETY: caller ensures acc.len() == 2 * half.
+        let hi_ptr = unsafe { acc.as_ptr().add(half) };
+        let w_ptr = weights.as_ptr();
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA);
+        let mut total = 0i64;
+        let mut i = 0;
+
+        while i + 8 <= half {
+            let block_end = (i + BLOCK).min(half);
+            let mut sum0 = _mm_setzero_si128();
+            let mut sum1 = _mm_setzero_si128();
+
+            while i + 16 <= block_end {
+                // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i + 16 <= half.
+                unsafe {
+                    let a0 = _mm_loadu_si128(lo_ptr.add(i).cast());
+                    let b0 = _mm_loadu_si128(hi_ptr.add(i).cast());
+                    let w0 = _mm_loadu_si128(w_ptr.add(i).cast());
+                    let ca0 = _mm_min_epi16(_mm_max_epi16(a0, zero), qa);
+                    let cb0 = _mm_min_epi16(_mm_max_epi16(b0, zero), qa);
+                    let vw0 = _mm_mullo_epi16(ca0, w0);
+                    sum0 = _mm_add_epi32(sum0, _mm_madd_epi16(vw0, cb0));
+
+                    let a1 = _mm_loadu_si128(lo_ptr.add(i + 8).cast());
+                    let b1 = _mm_loadu_si128(hi_ptr.add(i + 8).cast());
+                    let w1 = _mm_loadu_si128(w_ptr.add(i + 8).cast());
+                    let ca1 = _mm_min_epi16(_mm_max_epi16(a1, zero), qa);
+                    let cb1 = _mm_min_epi16(_mm_max_epi16(b1, zero), qa);
+                    let vw1 = _mm_mullo_epi16(ca1, w1);
+                    sum1 = _mm_add_epi32(sum1, _mm_madd_epi16(vw1, cb1));
+                }
+                i += 16;
+            }
+            while i + 8 <= block_end {
+                // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i + 8 <= half.
+                unsafe {
+                    let a = _mm_loadu_si128(lo_ptr.add(i).cast());
+                    let b = _mm_loadu_si128(hi_ptr.add(i).cast());
+                    let w = _mm_loadu_si128(w_ptr.add(i).cast());
+                    let ca = _mm_min_epi16(_mm_max_epi16(a, zero), qa);
+                    let cb = _mm_min_epi16(_mm_max_epi16(b, zero), qa);
+                    let vw = _mm_mullo_epi16(ca, w);
+                    sum0 = _mm_add_epi32(sum0, _mm_madd_epi16(vw, cb));
+                }
+                i += 8;
+            }
+
+            total += hsum_epi32_as_i64(sum0) + hsum_epi32_as_i64(sum1);
+        }
+
+        while i < half {
+            // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i < half.
+            let (a, b, w) = unsafe {
+                (
+                    *acc.get_unchecked(i),
+                    *acc.get_unchecked(half + i),
+                    *weights.get_unchecked(i),
+                )
+            };
+            total += i64::from(a.clamp(0, QA)) * i64::from(b.clamp(0, QA)) * i64::from(w);
+            i += 1;
+        }
+        total
+    }
+
+    /// Fused dual-perspective `pmaddwd` split-half `CReLU` `PairwiseMul` dot product
+    /// for `|w| <= MAX_FAST_WEIGHT`.
+    #[allow(dead_code)]
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
+    pub unsafe fn pairwise_dot_pair_fast(
+        us_acc: &[i16],
+        them_acc: &[i16],
+        us_weights: &[i16],
+        them_weights: &[i16],
+    ) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        const BLOCK: usize = 1024;
+
+        let half = us_weights.len();
+        let us_lo = us_acc.as_ptr();
+        let them_lo = them_acc.as_ptr();
+        // SAFETY: caller ensures us_acc.len() == them_acc.len() == 2 * half.
+        let (us_hi, them_hi) = unsafe { (us_acc.as_ptr().add(half), them_acc.as_ptr().add(half)) };
+        let uw_ptr = us_weights.as_ptr();
+        let tw_ptr = them_weights.as_ptr();
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA);
+        let mut total = 0i64;
+        let mut i = 0;
+
+        while i + 8 <= half {
+            let block_end = (i + BLOCK).min(half);
+            let mut us0 = _mm_setzero_si128();
+            let mut us1 = _mm_setzero_si128();
+            let mut them0 = _mm_setzero_si128();
+            let mut them1 = _mm_setzero_si128();
+
+            while i + 16 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 16 <= half.
+                unsafe {
+                    let ua0 = _mm_loadu_si128(us_lo.add(i).cast());
+                    let ub0 = _mm_loadu_si128(us_hi.add(i).cast());
+                    let uw0 = _mm_loadu_si128(uw_ptr.add(i).cast());
+                    let uca0 = _mm_min_epi16(_mm_max_epi16(ua0, zero), qa);
+                    let ucb0 = _mm_min_epi16(_mm_max_epi16(ub0, zero), qa);
+                    us0 = _mm_add_epi32(us0, _mm_madd_epi16(_mm_mullo_epi16(uca0, uw0), ucb0));
+
+                    let ta0 = _mm_loadu_si128(them_lo.add(i).cast());
+                    let tb0 = _mm_loadu_si128(them_hi.add(i).cast());
+                    let tw0 = _mm_loadu_si128(tw_ptr.add(i).cast());
+                    let tca0 = _mm_min_epi16(_mm_max_epi16(ta0, zero), qa);
+                    let tcb0 = _mm_min_epi16(_mm_max_epi16(tb0, zero), qa);
+                    them0 = _mm_add_epi32(them0, _mm_madd_epi16(_mm_mullo_epi16(tca0, tw0), tcb0));
+
+                    let ua1 = _mm_loadu_si128(us_lo.add(i + 8).cast());
+                    let ub1 = _mm_loadu_si128(us_hi.add(i + 8).cast());
+                    let uw1 = _mm_loadu_si128(uw_ptr.add(i + 8).cast());
+                    let uca1 = _mm_min_epi16(_mm_max_epi16(ua1, zero), qa);
+                    let ucb1 = _mm_min_epi16(_mm_max_epi16(ub1, zero), qa);
+                    us1 = _mm_add_epi32(us1, _mm_madd_epi16(_mm_mullo_epi16(uca1, uw1), ucb1));
+
+                    let ta1 = _mm_loadu_si128(them_lo.add(i + 8).cast());
+                    let tb1 = _mm_loadu_si128(them_hi.add(i + 8).cast());
+                    let tw1 = _mm_loadu_si128(tw_ptr.add(i + 8).cast());
+                    let tca1 = _mm_min_epi16(_mm_max_epi16(ta1, zero), qa);
+                    let tcb1 = _mm_min_epi16(_mm_max_epi16(tb1, zero), qa);
+                    them1 = _mm_add_epi32(them1, _mm_madd_epi16(_mm_mullo_epi16(tca1, tw1), tcb1));
+                }
+                i += 16;
+            }
+            while i + 8 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 8 <= half.
+                unsafe {
+                    let ua = _mm_loadu_si128(us_lo.add(i).cast());
+                    let ub = _mm_loadu_si128(us_hi.add(i).cast());
+                    let uw = _mm_loadu_si128(uw_ptr.add(i).cast());
+                    let uca = _mm_min_epi16(_mm_max_epi16(ua, zero), qa);
+                    let ucb = _mm_min_epi16(_mm_max_epi16(ub, zero), qa);
+                    us0 = _mm_add_epi32(us0, _mm_madd_epi16(_mm_mullo_epi16(uca, uw), ucb));
+
+                    let ta = _mm_loadu_si128(them_lo.add(i).cast());
+                    let tb = _mm_loadu_si128(them_hi.add(i).cast());
+                    let tw = _mm_loadu_si128(tw_ptr.add(i).cast());
+                    let tca = _mm_min_epi16(_mm_max_epi16(ta, zero), qa);
+                    let tcb = _mm_min_epi16(_mm_max_epi16(tb, zero), qa);
+                    them0 = _mm_add_epi32(them0, _mm_madd_epi16(_mm_mullo_epi16(tca, tw), tcb));
+                }
+                i += 8;
+            }
+
+            total += hsum_epi32_as_i64(us0)
+                + hsum_epi32_as_i64(us1)
+                + hsum_epi32_as_i64(them0)
+                + hsum_epi32_as_i64(them1);
+        }
+
+        while i < half {
+            // SAFETY: caller ensures valid lengths and i < half.
+            let (ua, ub, uw, ta, tb, tw) = unsafe {
+                (
+                    *us_acc.get_unchecked(i),
+                    *us_acc.get_unchecked(half + i),
+                    *us_weights.get_unchecked(i),
+                    *them_acc.get_unchecked(i),
+                    *them_acc.get_unchecked(half + i),
+                    *them_weights.get_unchecked(i),
+                )
+            };
+            total += i64::from(ua.clamp(0, QA)) * i64::from(ub.clamp(0, QA)) * i64::from(uw)
+                + i64::from(ta.clamp(0, QA)) * i64::from(tb.clamp(0, QA)) * i64::from(tw);
+            i += 1;
+        }
+        total
+    }
+
     #[target_feature(enable = "sse4.1")]
     #[inline]
     fn hsum_epi64(v: __m128i) -> i64 {
@@ -1337,21 +1766,21 @@ mod avx2 {
         _mm256_sub_epi16, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
     };
 
-    use super::{HIDDEN_SIZE, MAX_FAST_WEIGHT, QA};
+    use super::{MAX_FAST_WEIGHT, QA};
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub unsafe fn accumulate_features(
-        dst: &mut [i16; HIDDEN_SIZE],
-        biases: &[i16; HIDDEN_SIZE],
-        ft_weights: &[[i16; HIDDEN_SIZE]],
+    pub unsafe fn accumulate_features<const H: usize>(
+        dst: &mut [i16; H],
+        biases: &[i16; H],
+        ft_weights: &[[i16; H]],
         features: &[usize],
     ) {
         const CHUNK: usize = 128; // 8 x 16 i16 lanes in 8 YMM registers
         let mut offset = 0;
 
-        while offset + CHUNK <= HIDDEN_SIZE {
-            // SAFETY: offset + 128 <= HIDDEN_SIZE for every iteration; ft_weights[f] bounds-checked.
+        while offset + CHUNK <= H {
+            // SAFETY: offset + 128 <= H for every iteration; ft_weights[f] bounds-checked.
             unsafe {
                 let b_ptr = biases.as_ptr().add(offset);
                 let mut r0 = _mm256_loadu_si256(b_ptr.cast());
@@ -1387,8 +1816,8 @@ mod avx2 {
             }
             offset += CHUNK;
         }
-        while offset + 16 <= HIDDEN_SIZE {
-            // SAFETY: offset + 16 <= HIDDEN_SIZE; ft_weights[f] bounds-checked.
+        while offset + 16 <= H {
+            // SAFETY: offset + 16 <= H; ft_weights[f] bounds-checked.
             unsafe {
                 let mut r0 = _mm256_loadu_si256(biases.as_ptr().add(offset).cast());
                 for &f in features {
@@ -1401,7 +1830,7 @@ mod avx2 {
             }
             offset += 16;
         }
-        while offset < HIDDEN_SIZE {
+        while offset < H {
             let mut v = biases[offset];
             for &f in features {
                 v = v.wrapping_add(ft_weights[f][offset]);
@@ -2111,6 +2540,282 @@ mod avx2 {
         total
     }
 
+    /// Overflow-free split-half `CReLU` `PairwiseMul` dot product accumulating into `i64` lanes.
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn pairwise_dot(acc: &[i16], weights: &[i16]) -> i64 {
+        const { assert!(QA >= 0 && (QA as u32) * (QA as u32) <= u16::MAX as u32) };
+
+        let half = weights.len();
+        let lo_ptr = acc.as_ptr();
+        // SAFETY: caller ensures acc.len() == 2 * half.
+        let hi_ptr = unsafe { acc.as_ptr().add(half) };
+        let w_ptr = weights.as_ptr();
+
+        let mut sum0 = _mm256_setzero_si256();
+        let mut sum1 = _mm256_setzero_si256();
+        let mut sum2 = _mm256_setzero_si256();
+        let mut sum3 = _mm256_setzero_si256();
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA);
+
+        let mut i = 0;
+        while i + 16 <= half {
+            // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i + 16 <= half.
+            unsafe {
+                let a = _mm256_loadu_si256(lo_ptr.add(i).cast());
+                let b = _mm256_loadu_si256(hi_ptr.add(i).cast());
+                let w = _mm256_loadu_si256(w_ptr.add(i).cast());
+                let ca = _mm256_min_epi16(_mm256_max_epi16(a, zero), qa);
+                let cb = _mm256_min_epi16(_mm256_max_epi16(b, zero), qa);
+
+                let prod = _mm256_mullo_epi16(ca, cb);
+                let w_sign = _mm256_srai_epi16(w, 15);
+
+                let prod_lo = _mm256_unpacklo_epi16(prod, zero);
+                let w_lo = _mm256_unpacklo_epi16(w, w_sign);
+                sum0 = _mm256_add_epi64(sum0, _mm256_mul_epi32(prod_lo, w_lo));
+                sum1 = _mm256_add_epi64(
+                    sum1,
+                    _mm256_mul_epi32(_mm256_srli_epi64(prod_lo, 32), _mm256_srli_epi64(w_lo, 32)),
+                );
+
+                let prod_hi = _mm256_unpackhi_epi16(prod, zero);
+                let w_hi = _mm256_unpackhi_epi16(w, w_sign);
+                sum2 = _mm256_add_epi64(sum2, _mm256_mul_epi32(prod_hi, w_hi));
+                sum3 = _mm256_add_epi64(
+                    sum3,
+                    _mm256_mul_epi32(_mm256_srli_epi64(prod_hi, 32), _mm256_srli_epi64(w_hi, 32)),
+                );
+            }
+            i += 16;
+        }
+
+        let sum = _mm256_add_epi64(_mm256_add_epi64(sum0, sum1), _mm256_add_epi64(sum2, sum3));
+        let mut result = hsum_epi64(sum);
+
+        while i < half {
+            // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i < half.
+            let (a, b, w) = unsafe {
+                (
+                    *acc.get_unchecked(i),
+                    *acc.get_unchecked(half + i),
+                    *weights.get_unchecked(i),
+                )
+            };
+            result += i64::from(a.clamp(0, QA)) * i64::from(b.clamp(0, QA)) * i64::from(w);
+            i += 1;
+        }
+        result
+    }
+
+    /// Fast `vpmaddwd` split-half `CReLU` `PairwiseMul` dot product for `|w| <= MAX_FAST_WEIGHT`.
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn pairwise_dot_fast(acc: &[i16], weights: &[i16]) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        // 8 i32 lanes per combined YMM: 2048 / 8 = 256 pairs/lane -> <= 2.131e9 < i32::MAX.
+        const BLOCK: usize = 2048;
+
+        let half = weights.len();
+        let lo_ptr = acc.as_ptr();
+        // SAFETY: caller ensures acc.len() == 2 * half.
+        let hi_ptr = unsafe { acc.as_ptr().add(half) };
+        let w_ptr = weights.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA);
+        let mut total = 0i64;
+        let mut i = 0;
+
+        while i + 16 <= half {
+            let block_end = (i + BLOCK).min(half);
+            let mut sum0 = _mm256_setzero_si256();
+            let mut sum1 = _mm256_setzero_si256();
+
+            while i + 32 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 32 <= half.
+                unsafe {
+                    let a0 = _mm256_loadu_si256(lo_ptr.add(i).cast());
+                    let b0 = _mm256_loadu_si256(hi_ptr.add(i).cast());
+                    let w0 = _mm256_loadu_si256(w_ptr.add(i).cast());
+                    let ca0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qa);
+                    let cb0 = _mm256_min_epi16(_mm256_max_epi16(b0, zero), qa);
+                    let vw0 = _mm256_mullo_epi16(ca0, w0);
+                    sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(vw0, cb0));
+
+                    let a1 = _mm256_loadu_si256(lo_ptr.add(i + 16).cast());
+                    let b1 = _mm256_loadu_si256(hi_ptr.add(i + 16).cast());
+                    let w1 = _mm256_loadu_si256(w_ptr.add(i + 16).cast());
+                    let ca1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), qa);
+                    let cb1 = _mm256_min_epi16(_mm256_max_epi16(b1, zero), qa);
+                    let vw1 = _mm256_mullo_epi16(ca1, w1);
+                    sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(vw1, cb1));
+                }
+                i += 32;
+            }
+            while i + 16 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 16 <= half.
+                unsafe {
+                    let a = _mm256_loadu_si256(lo_ptr.add(i).cast());
+                    let b = _mm256_loadu_si256(hi_ptr.add(i).cast());
+                    let w = _mm256_loadu_si256(w_ptr.add(i).cast());
+                    let ca = _mm256_min_epi16(_mm256_max_epi16(a, zero), qa);
+                    let cb = _mm256_min_epi16(_mm256_max_epi16(b, zero), qa);
+                    let vw = _mm256_mullo_epi16(ca, w);
+                    sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(vw, cb));
+                }
+                i += 16;
+            }
+
+            total += hsum_epi32_as_i64(_mm256_add_epi32(sum0, sum1));
+        }
+
+        while i < half {
+            // SAFETY: caller ensures valid lengths and i < half.
+            let (a, b, w) = unsafe {
+                (
+                    *acc.get_unchecked(i),
+                    *acc.get_unchecked(half + i),
+                    *weights.get_unchecked(i),
+                )
+            };
+            total += i64::from(a.clamp(0, QA)) * i64::from(b.clamp(0, QA)) * i64::from(w);
+            i += 1;
+        }
+        total
+    }
+
+    /// Fused dual-perspective `vpmaddwd` split-half `CReLU` `PairwiseMul` dot product
+    /// for `|w| <= MAX_FAST_WEIGHT`.
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub unsafe fn pairwise_dot_pair_fast(
+        us_acc: &[i16],
+        them_acc: &[i16],
+        us_weights: &[i16],
+        them_weights: &[i16],
+    ) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        const BLOCK: usize = 2048;
+
+        let half = us_weights.len();
+        let us_lo = us_acc.as_ptr();
+        let them_lo = them_acc.as_ptr();
+        // SAFETY: caller ensures us_acc.len() == them_acc.len() == 2 * half.
+        let (us_hi, them_hi) = unsafe { (us_acc.as_ptr().add(half), them_acc.as_ptr().add(half)) };
+        let uw_ptr = us_weights.as_ptr();
+        let tw_ptr = them_weights.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let qa = _mm256_set1_epi16(QA);
+        let mut total = 0i64;
+        let mut i = 0;
+
+        while i + 16 <= half {
+            let block_end = (i + BLOCK).min(half);
+            let mut us0 = _mm256_setzero_si256();
+            let mut us1 = _mm256_setzero_si256();
+            let mut them0 = _mm256_setzero_si256();
+            let mut them1 = _mm256_setzero_si256();
+
+            while i + 32 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 32 <= half.
+                unsafe {
+                    let ua0 = _mm256_loadu_si256(us_lo.add(i).cast());
+                    let ub0 = _mm256_loadu_si256(us_hi.add(i).cast());
+                    let uw0 = _mm256_loadu_si256(uw_ptr.add(i).cast());
+                    let uca0 = _mm256_min_epi16(_mm256_max_epi16(ua0, zero), qa);
+                    let ucb0 = _mm256_min_epi16(_mm256_max_epi16(ub0, zero), qa);
+                    us0 = _mm256_add_epi32(
+                        us0,
+                        _mm256_madd_epi16(_mm256_mullo_epi16(uca0, uw0), ucb0),
+                    );
+
+                    let ta0 = _mm256_loadu_si256(them_lo.add(i).cast());
+                    let tb0 = _mm256_loadu_si256(them_hi.add(i).cast());
+                    let tw0 = _mm256_loadu_si256(tw_ptr.add(i).cast());
+                    let tca0 = _mm256_min_epi16(_mm256_max_epi16(ta0, zero), qa);
+                    let tcb0 = _mm256_min_epi16(_mm256_max_epi16(tb0, zero), qa);
+                    them0 = _mm256_add_epi32(
+                        them0,
+                        _mm256_madd_epi16(_mm256_mullo_epi16(tca0, tw0), tcb0),
+                    );
+
+                    let ua1 = _mm256_loadu_si256(us_lo.add(i + 16).cast());
+                    let ub1 = _mm256_loadu_si256(us_hi.add(i + 16).cast());
+                    let uw1 = _mm256_loadu_si256(uw_ptr.add(i + 16).cast());
+                    let uca1 = _mm256_min_epi16(_mm256_max_epi16(ua1, zero), qa);
+                    let ucb1 = _mm256_min_epi16(_mm256_max_epi16(ub1, zero), qa);
+                    us1 = _mm256_add_epi32(
+                        us1,
+                        _mm256_madd_epi16(_mm256_mullo_epi16(uca1, uw1), ucb1),
+                    );
+
+                    let ta1 = _mm256_loadu_si256(them_lo.add(i + 16).cast());
+                    let tb1 = _mm256_loadu_si256(them_hi.add(i + 16).cast());
+                    let tw1 = _mm256_loadu_si256(tw_ptr.add(i + 16).cast());
+                    let tca1 = _mm256_min_epi16(_mm256_max_epi16(ta1, zero), qa);
+                    let tcb1 = _mm256_min_epi16(_mm256_max_epi16(tb1, zero), qa);
+                    them1 = _mm256_add_epi32(
+                        them1,
+                        _mm256_madd_epi16(_mm256_mullo_epi16(tca1, tw1), tcb1),
+                    );
+                }
+                i += 32;
+            }
+            while i + 16 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 16 <= half.
+                unsafe {
+                    let ua = _mm256_loadu_si256(us_lo.add(i).cast());
+                    let ub = _mm256_loadu_si256(us_hi.add(i).cast());
+                    let uw = _mm256_loadu_si256(uw_ptr.add(i).cast());
+                    let uca = _mm256_min_epi16(_mm256_max_epi16(ua, zero), qa);
+                    let ucb = _mm256_min_epi16(_mm256_max_epi16(ub, zero), qa);
+                    us0 =
+                        _mm256_add_epi32(us0, _mm256_madd_epi16(_mm256_mullo_epi16(uca, uw), ucb));
+
+                    let ta = _mm256_loadu_si256(them_lo.add(i).cast());
+                    let tb = _mm256_loadu_si256(them_hi.add(i).cast());
+                    let tw = _mm256_loadu_si256(tw_ptr.add(i).cast());
+                    let tca = _mm256_min_epi16(_mm256_max_epi16(ta, zero), qa);
+                    let tcb = _mm256_min_epi16(_mm256_max_epi16(tb, zero), qa);
+                    them0 = _mm256_add_epi32(
+                        them0,
+                        _mm256_madd_epi16(_mm256_mullo_epi16(tca, tw), tcb),
+                    );
+                }
+                i += 16;
+            }
+
+            total += hsum_epi32_as_i64(_mm256_add_epi32(us0, us1))
+                + hsum_epi32_as_i64(_mm256_add_epi32(them0, them1));
+        }
+
+        while i < half {
+            // SAFETY: caller ensures valid lengths and i < half.
+            let (ua, ub, uw, ta, tb, tw) = unsafe {
+                (
+                    *us_acc.get_unchecked(i),
+                    *us_acc.get_unchecked(half + i),
+                    *us_weights.get_unchecked(i),
+                    *them_acc.get_unchecked(i),
+                    *them_acc.get_unchecked(half + i),
+                    *them_weights.get_unchecked(i),
+                )
+            };
+            total += i64::from(ua.clamp(0, QA)) * i64::from(ub.clamp(0, QA)) * i64::from(uw)
+                + i64::from(ta.clamp(0, QA)) * i64::from(tb.clamp(0, QA)) * i64::from(tw);
+            i += 1;
+        }
+        total
+    }
+
     #[target_feature(enable = "avx2")]
     #[inline]
     fn hsum_epi64(v: __m256i) -> i64 {
@@ -2146,21 +2851,21 @@ mod avx512 {
         _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
     };
 
-    use super::{HIDDEN_SIZE, MAX_FAST_WEIGHT, QA};
+    use super::{MAX_FAST_WEIGHT, QA};
 
     #[target_feature(enable = "avx512bw,avx512vl")]
     #[inline]
-    pub unsafe fn accumulate_features(
-        dst: &mut [i16; HIDDEN_SIZE],
-        biases: &[i16; HIDDEN_SIZE],
-        ft_weights: &[[i16; HIDDEN_SIZE]],
+    pub unsafe fn accumulate_features<const H: usize>(
+        dst: &mut [i16; H],
+        biases: &[i16; H],
+        ft_weights: &[[i16; H]],
         features: &[usize],
     ) {
-        const CHUNK: usize = 512; // 16 x 32 i16 lanes in 16 ZMM registers (single pass for HIDDEN_SIZE=512)
+        const CHUNK: usize = 512; // 16 x 32 i16 lanes in 16 ZMM registers (1 pass for 512, 2 passes for 1024)
         let mut offset = 0;
 
-        while offset + CHUNK <= HIDDEN_SIZE {
-            // SAFETY: offset + 512 <= HIDDEN_SIZE; ft_weights[f] is bounds-checked.
+        while offset + CHUNK <= H {
+            // SAFETY: offset + 512 <= H; ft_weights[f] is bounds-checked.
             unsafe {
                 let b_ptr = biases.as_ptr().add(offset);
                 let mut r0 = _mm512_loadu_si512(b_ptr.cast());
@@ -2220,8 +2925,8 @@ mod avx512 {
             }
             offset += CHUNK;
         }
-        while offset + 32 <= HIDDEN_SIZE {
-            // SAFETY: offset + 32 <= HIDDEN_SIZE; ft_weights[f] is bounds-checked.
+        while offset + 32 <= H {
+            // SAFETY: offset + 32 <= H; ft_weights[f] is bounds-checked.
             unsafe {
                 let mut r0 = _mm512_loadu_si512(biases.as_ptr().add(offset).cast());
                 for &f in features {
@@ -2234,7 +2939,7 @@ mod avx512 {
             }
             offset += 32;
         }
-        while offset < HIDDEN_SIZE {
+        while offset < H {
             let mut v = biases[offset];
             for &f in features {
                 v = v.wrapping_add(ft_weights[f][offset]);
@@ -3022,6 +3727,282 @@ mod avx512 {
         total
     }
 
+    /// Overflow-free split-half `CReLU` `PairwiseMul` dot product accumulating into `i64` lanes (32 pairs/iter).
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    #[inline]
+    pub unsafe fn pairwise_dot(acc: &[i16], weights: &[i16]) -> i64 {
+        const { assert!(QA >= 0 && (QA as u32) * (QA as u32) <= u16::MAX as u32) };
+
+        let half = weights.len();
+        let lo_ptr = acc.as_ptr();
+        // SAFETY: caller ensures acc.len() == 2 * half.
+        let hi_ptr = unsafe { acc.as_ptr().add(half) };
+        let w_ptr = weights.as_ptr();
+
+        let mut sum0 = _mm512_setzero_si512();
+        let mut sum1 = _mm512_setzero_si512();
+        let mut sum2 = _mm512_setzero_si512();
+        let mut sum3 = _mm512_setzero_si512();
+        let zero = _mm512_setzero_si512();
+        let qa = _mm512_set1_epi16(QA);
+
+        let mut i = 0;
+        while i + 32 <= half {
+            // SAFETY: caller ensures acc.len() == 2 * half, weights.len() == half, and i + 32 <= half.
+            unsafe {
+                let a = _mm512_loadu_si512(lo_ptr.add(i).cast());
+                let b = _mm512_loadu_si512(hi_ptr.add(i).cast());
+                let w = _mm512_loadu_si512(w_ptr.add(i).cast());
+                let ca = _mm512_min_epi16(_mm512_max_epi16(a, zero), qa);
+                let cb = _mm512_min_epi16(_mm512_max_epi16(b, zero), qa);
+
+                let prod = _mm512_mullo_epi16(ca, cb);
+                let w_sign = _mm512_srai_epi16(w, 15);
+
+                let prod_lo = _mm512_unpacklo_epi16(prod, zero);
+                let w_lo = _mm512_unpacklo_epi16(w, w_sign);
+                sum0 = _mm512_add_epi64(sum0, _mm512_mul_epi32(prod_lo, w_lo));
+                sum1 = _mm512_add_epi64(
+                    sum1,
+                    _mm512_mul_epi32(_mm512_srli_epi64(prod_lo, 32), _mm512_srli_epi64(w_lo, 32)),
+                );
+
+                let prod_hi = _mm512_unpackhi_epi16(prod, zero);
+                let w_hi = _mm512_unpackhi_epi16(w, w_sign);
+                sum2 = _mm512_add_epi64(sum2, _mm512_mul_epi32(prod_hi, w_hi));
+                sum3 = _mm512_add_epi64(
+                    sum3,
+                    _mm512_mul_epi32(_mm512_srli_epi64(prod_hi, 32), _mm512_srli_epi64(w_hi, 32)),
+                );
+            }
+            i += 32;
+        }
+
+        let sum = _mm512_add_epi64(_mm512_add_epi64(sum0, sum1), _mm512_add_epi64(sum2, sum3));
+        let mut result = hsum_epi64(sum);
+
+        while i < half {
+            // SAFETY: caller ensures valid lengths and i < half.
+            let (a, b, w) = unsafe {
+                (
+                    *acc.get_unchecked(i),
+                    *acc.get_unchecked(half + i),
+                    *weights.get_unchecked(i),
+                )
+            };
+            result += i64::from(a.clamp(0, QA)) * i64::from(b.clamp(0, QA)) * i64::from(w);
+            i += 1;
+        }
+        result
+    }
+
+    /// Fast `vpmaddwd` split-half `CReLU` `PairwiseMul` dot product for `|w| <= MAX_FAST_WEIGHT` (64 pairs/iter).
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    #[inline]
+    pub unsafe fn pairwise_dot_fast(acc: &[i16], weights: &[i16]) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        // 16 i32 lanes per combined ZMM: 2048 / 16 = 128 pairs/lane -> <= 1.065e9 < i32::MAX.
+        const BLOCK: usize = 2048;
+
+        let half = weights.len();
+        let lo_ptr = acc.as_ptr();
+        // SAFETY: caller ensures acc.len() == 2 * half.
+        let hi_ptr = unsafe { acc.as_ptr().add(half) };
+        let w_ptr = weights.as_ptr();
+        let zero = _mm512_setzero_si512();
+        let qa = _mm512_set1_epi16(QA);
+        let mut total = 0i64;
+        let mut i = 0;
+
+        while i + 32 <= half {
+            let block_end = (i + BLOCK).min(half);
+            let mut sum0 = _mm512_setzero_si512();
+            let mut sum1 = _mm512_setzero_si512();
+
+            while i + 64 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 64 <= half.
+                unsafe {
+                    let a0 = _mm512_loadu_si512(lo_ptr.add(i).cast());
+                    let b0 = _mm512_loadu_si512(hi_ptr.add(i).cast());
+                    let w0 = _mm512_loadu_si512(w_ptr.add(i).cast());
+                    let ca0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), qa);
+                    let cb0 = _mm512_min_epi16(_mm512_max_epi16(b0, zero), qa);
+                    let vw0 = _mm512_mullo_epi16(ca0, w0);
+                    sum0 = _mm512_add_epi32(sum0, _mm512_madd_epi16(vw0, cb0));
+
+                    let a1 = _mm512_loadu_si512(lo_ptr.add(i + 32).cast());
+                    let b1 = _mm512_loadu_si512(hi_ptr.add(i + 32).cast());
+                    let w1 = _mm512_loadu_si512(w_ptr.add(i + 32).cast());
+                    let ca1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), qa);
+                    let cb1 = _mm512_min_epi16(_mm512_max_epi16(b1, zero), qa);
+                    let vw1 = _mm512_mullo_epi16(ca1, w1);
+                    sum1 = _mm512_add_epi32(sum1, _mm512_madd_epi16(vw1, cb1));
+                }
+                i += 64;
+            }
+            while i + 32 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 32 <= half.
+                unsafe {
+                    let a = _mm512_loadu_si512(lo_ptr.add(i).cast());
+                    let b = _mm512_loadu_si512(hi_ptr.add(i).cast());
+                    let w = _mm512_loadu_si512(w_ptr.add(i).cast());
+                    let ca = _mm512_min_epi16(_mm512_max_epi16(a, zero), qa);
+                    let cb = _mm512_min_epi16(_mm512_max_epi16(b, zero), qa);
+                    let vw = _mm512_mullo_epi16(ca, w);
+                    sum0 = _mm512_add_epi32(sum0, _mm512_madd_epi16(vw, cb));
+                }
+                i += 32;
+            }
+
+            total += hsum_epi32_as_i64(_mm512_add_epi32(sum0, sum1));
+        }
+
+        while i < half {
+            // SAFETY: caller ensures valid lengths and i < half.
+            let (a, b, w) = unsafe {
+                (
+                    *acc.get_unchecked(i),
+                    *acc.get_unchecked(half + i),
+                    *weights.get_unchecked(i),
+                )
+            };
+            total += i64::from(a.clamp(0, QA)) * i64::from(b.clamp(0, QA)) * i64::from(w);
+            i += 1;
+        }
+        total
+    }
+
+    /// Fused dual-perspective `vpmaddwd` split-half `CReLU` `PairwiseMul` dot product
+    /// for `|w| <= MAX_FAST_WEIGHT` (64 pairs per perspective per iteration).
+    #[allow(dead_code)]
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    #[inline]
+    pub unsafe fn pairwise_dot_pair_fast(
+        us_acc: &[i16],
+        them_acc: &[i16],
+        us_weights: &[i16],
+        them_weights: &[i16],
+    ) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        const BLOCK: usize = 2048;
+
+        let half = us_weights.len();
+        let us_lo = us_acc.as_ptr();
+        let them_lo = them_acc.as_ptr();
+        // SAFETY: caller ensures us_acc.len() == them_acc.len() == 2 * half.
+        let (us_hi, them_hi) = unsafe { (us_acc.as_ptr().add(half), them_acc.as_ptr().add(half)) };
+        let uw_ptr = us_weights.as_ptr();
+        let tw_ptr = them_weights.as_ptr();
+        let zero = _mm512_setzero_si512();
+        let qa = _mm512_set1_epi16(QA);
+        let mut total = 0i64;
+        let mut i = 0;
+
+        while i + 32 <= half {
+            let block_end = (i + BLOCK).min(half);
+            let mut us0 = _mm512_setzero_si512();
+            let mut us1 = _mm512_setzero_si512();
+            let mut them0 = _mm512_setzero_si512();
+            let mut them1 = _mm512_setzero_si512();
+
+            while i + 64 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 64 <= half.
+                unsafe {
+                    let ua0 = _mm512_loadu_si512(us_lo.add(i).cast());
+                    let ub0 = _mm512_loadu_si512(us_hi.add(i).cast());
+                    let uw0 = _mm512_loadu_si512(uw_ptr.add(i).cast());
+                    let uca0 = _mm512_min_epi16(_mm512_max_epi16(ua0, zero), qa);
+                    let ucb0 = _mm512_min_epi16(_mm512_max_epi16(ub0, zero), qa);
+                    us0 = _mm512_add_epi32(
+                        us0,
+                        _mm512_madd_epi16(_mm512_mullo_epi16(uca0, uw0), ucb0),
+                    );
+
+                    let ta0 = _mm512_loadu_si512(them_lo.add(i).cast());
+                    let tb0 = _mm512_loadu_si512(them_hi.add(i).cast());
+                    let tw0 = _mm512_loadu_si512(tw_ptr.add(i).cast());
+                    let tca0 = _mm512_min_epi16(_mm512_max_epi16(ta0, zero), qa);
+                    let tcb0 = _mm512_min_epi16(_mm512_max_epi16(tb0, zero), qa);
+                    them0 = _mm512_add_epi32(
+                        them0,
+                        _mm512_madd_epi16(_mm512_mullo_epi16(tca0, tw0), tcb0),
+                    );
+
+                    let ua1 = _mm512_loadu_si512(us_lo.add(i + 32).cast());
+                    let ub1 = _mm512_loadu_si512(us_hi.add(i + 32).cast());
+                    let uw1 = _mm512_loadu_si512(uw_ptr.add(i + 32).cast());
+                    let uca1 = _mm512_min_epi16(_mm512_max_epi16(ua1, zero), qa);
+                    let ucb1 = _mm512_min_epi16(_mm512_max_epi16(ub1, zero), qa);
+                    us1 = _mm512_add_epi32(
+                        us1,
+                        _mm512_madd_epi16(_mm512_mullo_epi16(uca1, uw1), ucb1),
+                    );
+
+                    let ta1 = _mm512_loadu_si512(them_lo.add(i + 32).cast());
+                    let tb1 = _mm512_loadu_si512(them_hi.add(i + 32).cast());
+                    let tw1 = _mm512_loadu_si512(tw_ptr.add(i + 32).cast());
+                    let tca1 = _mm512_min_epi16(_mm512_max_epi16(ta1, zero), qa);
+                    let tcb1 = _mm512_min_epi16(_mm512_max_epi16(tb1, zero), qa);
+                    them1 = _mm512_add_epi32(
+                        them1,
+                        _mm512_madd_epi16(_mm512_mullo_epi16(tca1, tw1), tcb1),
+                    );
+                }
+                i += 64;
+            }
+            while i + 32 <= block_end {
+                // SAFETY: caller ensures valid lengths and i + 32 <= half.
+                unsafe {
+                    let ua = _mm512_loadu_si512(us_lo.add(i).cast());
+                    let ub = _mm512_loadu_si512(us_hi.add(i).cast());
+                    let uw = _mm512_loadu_si512(uw_ptr.add(i).cast());
+                    let uca = _mm512_min_epi16(_mm512_max_epi16(ua, zero), qa);
+                    let ucb = _mm512_min_epi16(_mm512_max_epi16(ub, zero), qa);
+                    us0 =
+                        _mm512_add_epi32(us0, _mm512_madd_epi16(_mm512_mullo_epi16(uca, uw), ucb));
+
+                    let ta = _mm512_loadu_si512(them_lo.add(i).cast());
+                    let tb = _mm512_loadu_si512(them_hi.add(i).cast());
+                    let tw = _mm512_loadu_si512(tw_ptr.add(i).cast());
+                    let tca = _mm512_min_epi16(_mm512_max_epi16(ta, zero), qa);
+                    let tcb = _mm512_min_epi16(_mm512_max_epi16(tb, zero), qa);
+                    them0 = _mm512_add_epi32(
+                        them0,
+                        _mm512_madd_epi16(_mm512_mullo_epi16(tca, tw), tcb),
+                    );
+                }
+                i += 32;
+            }
+
+            total += hsum_epi32_as_i64(_mm512_add_epi32(us0, us1))
+                + hsum_epi32_as_i64(_mm512_add_epi32(them0, them1));
+        }
+
+        while i < half {
+            // SAFETY: caller ensures valid lengths and i < half.
+            let (ua, ub, uw, ta, tb, tw) = unsafe {
+                (
+                    *us_acc.get_unchecked(i),
+                    *us_acc.get_unchecked(half + i),
+                    *us_weights.get_unchecked(i),
+                    *them_acc.get_unchecked(i),
+                    *them_acc.get_unchecked(half + i),
+                    *them_weights.get_unchecked(i),
+                )
+            };
+            total += i64::from(ua.clamp(0, QA)) * i64::from(ub.clamp(0, QA)) * i64::from(uw)
+                + i64::from(ta.clamp(0, QA)) * i64::from(tb.clamp(0, QA)) * i64::from(tw);
+            i += 1;
+        }
+        total
+    }
+
     #[target_feature(enable = "avx512bw,avx512vl")]
     #[inline]
     fn hsum_epi64(v: __m512i) -> i64 {
@@ -3055,20 +4036,20 @@ mod neon {
         vmlal_s32, vmovl_s16, vmulq_s16, vmulq_s32, vpaddlq_s32, vst1q_s16, vsubq_s16,
     };
 
-    use super::{HIDDEN_SIZE, MAX_FAST_WEIGHT, QA};
+    use super::{MAX_FAST_WEIGHT, QA};
 
     #[inline]
-    pub unsafe fn accumulate_features(
-        dst: &mut [i16; HIDDEN_SIZE],
-        biases: &[i16; HIDDEN_SIZE],
-        ft_weights: &[[i16; HIDDEN_SIZE]],
+    pub unsafe fn accumulate_features<const H: usize>(
+        dst: &mut [i16; H],
+        biases: &[i16; H],
+        ft_weights: &[[i16; H]],
         features: &[usize],
     ) {
         const CHUNK: usize = 64; // 8 x 8 i16 lanes in 8 NEON registers
         let mut offset = 0;
 
-        while offset + CHUNK <= HIDDEN_SIZE {
-            // SAFETY: offset + 64 <= HIDDEN_SIZE for every iteration; ft_weights[f] bounds-checked.
+        while offset + CHUNK <= H {
+            // SAFETY: offset + 64 <= H for every iteration; ft_weights[f] bounds-checked.
             unsafe {
                 let b_ptr = biases.as_ptr().add(offset);
                 let mut r0 = vld1q_s16(b_ptr);
@@ -3104,8 +4085,8 @@ mod neon {
             }
             offset += CHUNK;
         }
-        while offset + 8 <= HIDDEN_SIZE {
-            // SAFETY: offset + 8 <= HIDDEN_SIZE; ft_weights[f] bounds-checked.
+        while offset + 8 <= H {
+            // SAFETY: offset + 8 <= H; ft_weights[f] bounds-checked.
             unsafe {
                 let mut r0 = vld1q_s16(biases.as_ptr().add(offset));
                 for &f in features {
@@ -3115,7 +4096,7 @@ mod neon {
             }
             offset += 8;
         }
-        while offset < HIDDEN_SIZE {
+        while offset < H {
             let mut v = biases[offset];
             for &f in features {
                 v = v.wrapping_add(ft_weights[f][offset]);
@@ -3736,6 +4717,211 @@ mod neon {
             total
         }
     }
+
+    /// Overflow-free split-half `CReLU` `PairwiseMul` dot product accumulating into `i64` via `vmlal_s32`.
+    #[allow(dead_code)]
+    #[inline]
+    pub unsafe fn pairwise_dot(acc: &[i16], weights: &[i16]) -> i64 {
+        // SAFETY: caller ensures acc.len() == 2 * weights.len() and NEON is mandatory on AArch64.
+        unsafe {
+            let half = weights.len();
+            let lo_ptr = acc.as_ptr();
+            let hi_ptr = acc.as_ptr().add(half);
+            let w_ptr = weights.as_ptr();
+            let mut sum0 = vdupq_n_s64(0);
+            let mut sum1 = vdupq_n_s64(0);
+            let zero = vdupq_n_s16(0);
+            let qa = vdupq_n_s16(QA);
+
+            let mut i = 0;
+            while i + 8 <= half {
+                let a = vld1q_s16(lo_ptr.add(i));
+                let b = vld1q_s16(hi_ptr.add(i));
+                let w = vld1q_s16(w_ptr.add(i));
+                let ca = vminq_s16(vmaxq_s16(a, zero), qa);
+                let cb = vminq_s16(vmaxq_s16(b, zero), qa);
+
+                let ca_lo = vmovl_s16(vget_low_s16(ca));
+                let cb_lo = vmovl_s16(vget_low_s16(cb));
+                let w_lo = vmovl_s16(vget_low_s16(w));
+                let prod_lo = vmulq_s32(ca_lo, cb_lo);
+                sum0 = vmlal_s32(sum0, vget_low_s32(prod_lo), vget_low_s32(w_lo));
+                sum1 = vmlal_s32(sum1, vget_high_s32(prod_lo), vget_high_s32(w_lo));
+
+                let ca_hi = vmovl_s16(vget_high_s16(ca));
+                let cb_hi = vmovl_s16(vget_high_s16(cb));
+                let w_hi = vmovl_s16(vget_high_s16(w));
+                let prod_hi = vmulq_s32(ca_hi, cb_hi);
+                sum0 = vmlal_s32(sum0, vget_low_s32(prod_hi), vget_low_s32(w_hi));
+                sum1 = vmlal_s32(sum1, vget_high_s32(prod_hi), vget_high_s32(w_hi));
+
+                i += 8;
+            }
+
+            let mut result = vaddvq_s64(vaddq_s64(sum0, sum1));
+
+            while i < half {
+                let ca = i64::from((*acc.get_unchecked(i)).clamp(0, QA));
+                let cb = i64::from((*acc.get_unchecked(half + i)).clamp(0, QA));
+                result += ca * cb * i64::from(*weights.get_unchecked(i));
+                i += 1;
+            }
+            result
+        }
+    }
+
+    /// Fast `vmulq_s16` + `vmlal_s16` split-half `CReLU` `PairwiseMul` dot product
+    /// for `|w| <= MAX_FAST_WEIGHT`.
+    #[allow(dead_code)]
+    #[inline]
+    pub unsafe fn pairwise_dot_fast(acc: &[i16], weights: &[i16]) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        const BLOCK: usize = 2048;
+
+        // SAFETY: caller ensures acc.len() == 2 * weights.len() and NEON is mandatory on AArch64.
+        unsafe {
+            let half = weights.len();
+            let lo_ptr = acc.as_ptr();
+            let hi_ptr = acc.as_ptr().add(half);
+            let w_ptr = weights.as_ptr();
+            let zero = vdupq_n_s16(0);
+            let qa = vdupq_n_s16(QA);
+            let mut total = 0i64;
+            let mut i = 0;
+
+            while i + 8 <= half {
+                let block_end = (i + BLOCK).min(half);
+                let mut sum0 = vdupq_n_s32(0);
+                let mut sum1 = vdupq_n_s32(0);
+                let mut sum2 = vdupq_n_s32(0);
+                let mut sum3 = vdupq_n_s32(0);
+
+                while i + 16 <= block_end {
+                    let a0 = vld1q_s16(lo_ptr.add(i));
+                    let b0 = vld1q_s16(hi_ptr.add(i));
+                    let w0 = vld1q_s16(w_ptr.add(i));
+                    let ca0 = vminq_s16(vmaxq_s16(a0, zero), qa);
+                    let cb0 = vminq_s16(vmaxq_s16(b0, zero), qa);
+                    let vw0 = vmulq_s16(ca0, w0);
+                    sum0 = vmlal_s16(sum0, vget_low_s16(vw0), vget_low_s16(cb0));
+                    sum1 = vmlal_s16(sum1, vget_high_s16(vw0), vget_high_s16(cb0));
+
+                    let a1 = vld1q_s16(lo_ptr.add(i + 8));
+                    let b1 = vld1q_s16(hi_ptr.add(i + 8));
+                    let w1 = vld1q_s16(w_ptr.add(i + 8));
+                    let ca1 = vminq_s16(vmaxq_s16(a1, zero), qa);
+                    let cb1 = vminq_s16(vmaxq_s16(b1, zero), qa);
+                    let vw1 = vmulq_s16(ca1, w1);
+                    sum2 = vmlal_s16(sum2, vget_low_s16(vw1), vget_low_s16(cb1));
+                    sum3 = vmlal_s16(sum3, vget_high_s16(vw1), vget_high_s16(cb1));
+
+                    i += 16;
+                }
+                while i + 8 <= block_end {
+                    let a = vld1q_s16(lo_ptr.add(i));
+                    let b = vld1q_s16(hi_ptr.add(i));
+                    let w = vld1q_s16(w_ptr.add(i));
+                    let ca = vminq_s16(vmaxq_s16(a, zero), qa);
+                    let cb = vminq_s16(vmaxq_s16(b, zero), qa);
+                    let vw = vmulq_s16(ca, w);
+                    sum0 = vmlal_s16(sum0, vget_low_s16(vw), vget_low_s16(cb));
+                    sum1 = vmlal_s16(sum1, vget_high_s16(vw), vget_high_s16(cb));
+
+                    i += 8;
+                }
+
+                let s01 = vaddq_s64(vpaddlq_s32(sum0), vpaddlq_s32(sum1));
+                let s23 = vaddq_s64(vpaddlq_s32(sum2), vpaddlq_s32(sum3));
+                total += vaddvq_s64(vaddq_s64(s01, s23));
+            }
+
+            while i < half {
+                let ca = i64::from((*acc.get_unchecked(i)).clamp(0, QA));
+                let cb = i64::from((*acc.get_unchecked(half + i)).clamp(0, QA));
+                total += ca * cb * i64::from(*weights.get_unchecked(i));
+                i += 1;
+            }
+            total
+        }
+    }
+
+    /// Fused dual-perspective `vmulq_s16` + `vmlal_s16` split-half `CReLU` `PairwiseMul`
+    /// dot product for `|w| <= MAX_FAST_WEIGHT`.
+    #[allow(dead_code)]
+    #[inline]
+    pub unsafe fn pairwise_dot_pair_fast(
+        us_acc: &[i16],
+        them_acc: &[i16],
+        us_weights: &[i16],
+        them_weights: &[i16],
+    ) -> i64 {
+        const {
+            assert!(QA >= 0 && (QA as i32) * (MAX_FAST_WEIGHT as i32) <= i16::MAX as i32);
+        };
+        const BLOCK: usize = 2048;
+
+        // SAFETY: caller ensures valid lengths and NEON is mandatory on AArch64.
+        unsafe {
+            let half = us_weights.len();
+            let us_lo_ptr = us_acc.as_ptr();
+            let us_hi_ptr = us_acc.as_ptr().add(half);
+            let them_lo_ptr = them_acc.as_ptr();
+            let them_hi_ptr = them_acc.as_ptr().add(half);
+            let uw_ptr = us_weights.as_ptr();
+            let tw_ptr = them_weights.as_ptr();
+            let zero = vdupq_n_s16(0);
+            let qa = vdupq_n_s16(QA);
+            let mut total = 0i64;
+            let mut i = 0;
+
+            while i + 8 <= half {
+                let block_end = (i + BLOCK).min(half);
+                let mut us_lo = vdupq_n_s32(0);
+                let mut us_hi = vdupq_n_s32(0);
+                let mut them_lo = vdupq_n_s32(0);
+                let mut them_hi = vdupq_n_s32(0);
+
+                while i + 8 <= block_end {
+                    let ua = vld1q_s16(us_lo_ptr.add(i));
+                    let ub = vld1q_s16(us_hi_ptr.add(i));
+                    let uw = vld1q_s16(uw_ptr.add(i));
+                    let uca = vminq_s16(vmaxq_s16(ua, zero), qa);
+                    let ucb = vminq_s16(vmaxq_s16(ub, zero), qa);
+                    let uvw = vmulq_s16(uca, uw);
+                    us_lo = vmlal_s16(us_lo, vget_low_s16(uvw), vget_low_s16(ucb));
+                    us_hi = vmlal_s16(us_hi, vget_high_s16(uvw), vget_high_s16(ucb));
+
+                    let ta = vld1q_s16(them_lo_ptr.add(i));
+                    let tb = vld1q_s16(them_hi_ptr.add(i));
+                    let tw = vld1q_s16(tw_ptr.add(i));
+                    let tca = vminq_s16(vmaxq_s16(ta, zero), qa);
+                    let tcb = vminq_s16(vmaxq_s16(tb, zero), qa);
+                    let tvw = vmulq_s16(tca, tw);
+                    them_lo = vmlal_s16(them_lo, vget_low_s16(tvw), vget_low_s16(tcb));
+                    them_hi = vmlal_s16(them_hi, vget_high_s16(tvw), vget_high_s16(tcb));
+
+                    i += 8;
+                }
+
+                let us_sum = vaddq_s64(vpaddlq_s32(us_lo), vpaddlq_s32(us_hi));
+                let them_sum = vaddq_s64(vpaddlq_s32(them_lo), vpaddlq_s32(them_hi));
+                total += vaddvq_s64(vaddq_s64(us_sum, them_sum));
+            }
+
+            while i < half {
+                let uca = i64::from((*us_acc.get_unchecked(i)).clamp(0, QA));
+                let ucb = i64::from((*us_acc.get_unchecked(half + i)).clamp(0, QA));
+                let tca = i64::from((*them_acc.get_unchecked(i)).clamp(0, QA));
+                let tcb = i64::from((*them_acc.get_unchecked(half + i)).clamp(0, QA));
+                total += uca * ucb * i64::from(*us_weights.get_unchecked(i))
+                    + tca * tcb * i64::from(*them_weights.get_unchecked(i));
+                i += 1;
+            }
+            total
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3744,6 +4930,7 @@ mod tests {
 
     const TEST_LENGTHS: &[usize] = &[
         0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 512, 768,
+        1024,
     ];
 
     fn make_acc(len: usize, mul: i32, bias: i32) -> Vec<i16> {
@@ -4131,10 +5318,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accumulate_features_matches_scalar_across_backends() {
-        let biases: [i16; HIDDEN_SIZE] = std::array::from_fn(|i| (i as i16).wrapping_mul(13) - 200);
-        let ft_weights: Vec<[i16; HIDDEN_SIZE]> = (0..40)
+    fn assert_accumulate_features_for<const H: usize>() {
+        let biases: [i16; H] = std::array::from_fn(|i| (i as i16).wrapping_mul(13) - 200);
+        let ft_weights: Vec<[i16; H]> = (0..40)
             .map(|f| std::array::from_fn(|h| ((f * 31 + h * 7) as i32 % 401 - 200) as i16))
             .collect();
 
@@ -4144,31 +5330,312 @@ mod tests {
             &[3, 17, 39][..],
             &(0..32).collect::<Vec<_>>()[..],
         ] {
-            let mut simd_dst = [0i16; HIDDEN_SIZE];
-            let mut scalar_dst = [0i16; HIDDEN_SIZE];
+            let mut simd_dst = [0i16; H];
+            let mut scalar_dst = [0i16; H];
 
             accumulate_features(&mut simd_dst, &biases, &ft_weights, features);
             scalar::accumulate_features(&mut scalar_dst, &biases, &ft_weights, features);
-            assert_eq!(simd_dst, scalar_dst);
+            assert_eq!(simd_dst, scalar_dst, "H={H}");
 
             #[cfg(target_arch = "x86_64")]
             {
                 if is_x86_feature_detected!("sse4.1") {
-                    let mut dst = [0i16; HIDDEN_SIZE];
+                    let mut dst = [0i16; H];
                     unsafe { sse41::accumulate_features(&mut dst, &biases, &ft_weights, features) };
-                    assert_eq!(dst, scalar_dst, "sse41::accumulate_features mismatch");
+                    assert_eq!(dst, scalar_dst, "sse41::accumulate_features mismatch H={H}");
                 }
                 if is_x86_feature_detected!("avx2") {
-                    let mut dst = [0i16; HIDDEN_SIZE];
+                    let mut dst = [0i16; H];
                     unsafe { avx2::accumulate_features(&mut dst, &biases, &ft_weights, features) };
-                    assert_eq!(dst, scalar_dst, "avx2::accumulate_features mismatch");
+                    assert_eq!(dst, scalar_dst, "avx2::accumulate_features mismatch H={H}");
                 }
                 if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
-                    let mut dst = [0i16; HIDDEN_SIZE];
+                    let mut dst = [0i16; H];
                     unsafe {
                         avx512::accumulate_features(&mut dst, &biases, &ft_weights, features)
                     };
-                    assert_eq!(dst, scalar_dst, "avx512::accumulate_features mismatch");
+                    assert_eq!(
+                        dst, scalar_dst,
+                        "avx512::accumulate_features mismatch H={H}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accumulate_features_matches_scalar_across_backends() {
+        assert_accumulate_features_for::<512>();
+        assert_accumulate_features_for::<1024>();
+    }
+
+    #[test]
+    fn pairwise_dot_and_fast_match_scalar_across_lengths_and_backends() {
+        for &half in TEST_LENGTHS {
+            let mut acc = make_acc(half, 17, 400);
+            acc.extend(make_acc(half, 31, 610)); // asymmetric second half
+            let fast_w = make_fast_weights(half, 13);
+            let ext_w = make_extreme_weights(half, 5);
+
+            let exp_fast = scalar::pairwise_dot(&acc, &fast_w);
+            let exp_ext = scalar::pairwise_dot(&acc, &ext_w);
+
+            assert_eq!(
+                pairwise_dot(&acc, &fast_w),
+                exp_fast,
+                "pairwise_dot(fast_w) half={half}"
+            );
+            assert_eq!(
+                pairwise_dot_fast(&acc, &fast_w),
+                exp_fast,
+                "pairwise_dot_fast half={half}"
+            );
+            assert_eq!(
+                pairwise_dot(&acc, &ext_w),
+                exp_ext,
+                "pairwise_dot(ext_w) half={half}"
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("sse4.1") {
+                    assert_eq!(
+                        unsafe { sse41::pairwise_dot(&acc, &ext_w) },
+                        exp_ext,
+                        "sse41::pairwise_dot(ext_w) half={half}",
+                    );
+                    assert_eq!(
+                        unsafe { sse41::pairwise_dot_fast(&acc, &fast_w) },
+                        exp_fast,
+                        "sse41::pairwise_dot_fast half={half}",
+                    );
+                }
+                if is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { avx2::pairwise_dot(&acc, &ext_w) },
+                        exp_ext,
+                        "avx2::pairwise_dot(ext_w) half={half}",
+                    );
+                    assert_eq!(
+                        unsafe { avx2::pairwise_dot_fast(&acc, &fast_w) },
+                        exp_fast,
+                        "avx2::pairwise_dot_fast half={half}",
+                    );
+                }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
+                    assert_eq!(
+                        unsafe { avx512::pairwise_dot(&acc, &ext_w) },
+                        exp_ext,
+                        "avx512::pairwise_dot(ext_w) half={half}",
+                    );
+                    assert_eq!(
+                        unsafe { avx512::pairwise_dot_fast(&acc, &fast_w) },
+                        exp_fast,
+                        "avx512::pairwise_dot_fast half={half}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairwise_dot_pair_and_pair_fast_match_scalar_across_lengths_and_backends() {
+        for &half in TEST_LENGTHS {
+            let mut us_acc = make_acc(half, 13, 300);
+            us_acc.extend(make_acc(half, 23, 550));
+            let mut them_acc = make_acc(half, 29, 700);
+            them_acc.extend(make_acc(half, 11, 210));
+            let us_fast_w = make_fast_weights(half, 3);
+            let them_fast_w = make_fast_weights(half, 97);
+            let us_ext_w = make_extreme_weights(half, 1);
+            let them_ext_w = make_extreme_weights(half, 4);
+
+            let exp_fast =
+                scalar::pairwise_dot_pair_fast(&us_acc, &them_acc, &us_fast_w, &them_fast_w);
+            let exp_ext = scalar::pairwise_dot(&us_acc, &us_ext_w)
+                + scalar::pairwise_dot(&them_acc, &them_ext_w);
+
+            assert_eq!(
+                pairwise_dot_pair(&us_acc, &them_acc, &us_fast_w, &them_fast_w),
+                exp_fast,
+                "pairwise_dot_pair(fast_w) half={half}",
+            );
+            assert_eq!(
+                pairwise_dot_pair(&us_acc, &them_acc, &us_ext_w, &them_ext_w),
+                exp_ext,
+                "pairwise_dot_pair(ext_w) half={half}",
+            );
+            assert_eq!(
+                pairwise_dot_pair_fast(&us_acc, &them_acc, &us_fast_w, &them_fast_w),
+                exp_fast,
+                "pairwise_dot_pair_fast half={half}",
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("sse4.1") {
+                    assert_eq!(
+                        unsafe {
+                            sse41::pairwise_dot_pair_fast(
+                                &us_acc,
+                                &them_acc,
+                                &us_fast_w,
+                                &them_fast_w,
+                            )
+                        },
+                        exp_fast,
+                        "sse41::pairwise_dot_pair_fast half={half}",
+                    );
+                }
+                if is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe {
+                            avx2::pairwise_dot_pair_fast(
+                                &us_acc,
+                                &them_acc,
+                                &us_fast_w,
+                                &them_fast_w,
+                            )
+                        },
+                        exp_fast,
+                        "avx2::pairwise_dot_pair_fast half={half}",
+                    );
+                }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
+                    assert_eq!(
+                        unsafe {
+                            avx512::pairwise_dot_pair_fast(
+                                &us_acc,
+                                &them_acc,
+                                &us_fast_w,
+                                &them_fast_w,
+                            )
+                        },
+                        exp_fast,
+                        "avx512::pairwise_dot_pair_fast half={half}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairwise_dot_fast_is_overflow_free_at_2048_and_beyond() {
+        for half in [256, 512, 768, 2048, 2501] {
+            let acc = vec![QA; half * 2];
+            let pos_w = vec![MAX_FAST_WEIGHT; half];
+            let neg_w = vec![-MAX_FAST_WEIGHT; half];
+
+            let exp_pos = half as i64 * i64::from(QA) * i64::from(QA) * i64::from(MAX_FAST_WEIGHT);
+            let exp_neg = -exp_pos;
+
+            assert_eq!(pairwise_dot_fast(&acc, &pos_w), exp_pos, "pos half={half}");
+            assert_eq!(pairwise_dot_fast(&acc, &neg_w), exp_neg, "neg half={half}");
+            assert_eq!(
+                pairwise_dot_pair_fast(&acc, &acc, &pos_w, &pos_w),
+                2 * exp_pos,
+                "pair pos half={half}",
+            );
+            assert_eq!(
+                pairwise_dot_pair_fast(&acc, &acc, &neg_w, &neg_w),
+                2 * exp_neg,
+                "pair neg half={half}",
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("sse4.1") {
+                    assert_eq!(unsafe { sse41::pairwise_dot_fast(&acc, &pos_w) }, exp_pos);
+                    assert_eq!(unsafe { sse41::pairwise_dot_fast(&acc, &neg_w) }, exp_neg);
+                    assert_eq!(
+                        unsafe { sse41::pairwise_dot_pair_fast(&acc, &acc, &pos_w, &pos_w) },
+                        2 * exp_pos,
+                    );
+                    assert_eq!(
+                        unsafe { sse41::pairwise_dot_pair_fast(&acc, &acc, &neg_w, &neg_w) },
+                        2 * exp_neg,
+                    );
+                }
+                if is_x86_feature_detected!("avx2") {
+                    assert_eq!(unsafe { avx2::pairwise_dot_fast(&acc, &pos_w) }, exp_pos);
+                    assert_eq!(unsafe { avx2::pairwise_dot_fast(&acc, &neg_w) }, exp_neg);
+                    assert_eq!(
+                        unsafe { avx2::pairwise_dot_pair_fast(&acc, &acc, &pos_w, &pos_w) },
+                        2 * exp_pos,
+                    );
+                    assert_eq!(
+                        unsafe { avx2::pairwise_dot_pair_fast(&acc, &acc, &neg_w, &neg_w) },
+                        2 * exp_neg,
+                    );
+                }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
+                    assert_eq!(unsafe { avx512::pairwise_dot_fast(&acc, &pos_w) }, exp_pos);
+                    assert_eq!(unsafe { avx512::pairwise_dot_fast(&acc, &neg_w) }, exp_neg);
+                    assert_eq!(
+                        unsafe { avx512::pairwise_dot_pair_fast(&acc, &acc, &pos_w, &pos_w) },
+                        2 * exp_pos,
+                    );
+                    assert_eq!(
+                        unsafe { avx512::pairwise_dot_pair_fast(&acc, &acc, &neg_w, &neg_w) },
+                        2 * exp_neg,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairwise_dot_handles_extreme_weights_without_i32_overflow() {
+        for half in [256, 512, 768] {
+            let acc = vec![QA; half * 2];
+            let max_weights = vec![i16::MAX; half];
+            let min_weights = vec![i16::MIN; half];
+
+            let expected_max = half as i64 * i64::from(QA) * i64::from(QA) * i64::from(i16::MAX);
+            let expected_min = half as i64 * i64::from(QA) * i64::from(QA) * i64::from(i16::MIN);
+
+            assert_eq!(pairwise_dot(&acc, &max_weights), expected_max);
+            assert_eq!(pairwise_dot(&acc, &min_weights), expected_min);
+            assert_eq!(
+                pairwise_dot_pair(&acc, &acc, &max_weights, &max_weights),
+                2 * expected_max,
+            );
+            assert_eq!(
+                pairwise_dot_pair(&acc, &acc, &min_weights, &min_weights),
+                2 * expected_min,
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("sse4.1") {
+                    assert_eq!(
+                        unsafe { sse41::pairwise_dot(&acc, &max_weights) },
+                        expected_max
+                    );
+                    assert_eq!(
+                        unsafe { sse41::pairwise_dot(&acc, &min_weights) },
+                        expected_min
+                    );
+                }
+                if is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { avx2::pairwise_dot(&acc, &max_weights) },
+                        expected_max
+                    );
+                    assert_eq!(
+                        unsafe { avx2::pairwise_dot(&acc, &min_weights) },
+                        expected_min
+                    );
+                }
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
+                    assert_eq!(
+                        unsafe { avx512::pairwise_dot(&acc, &max_weights) },
+                        expected_max
+                    );
+                    assert_eq!(
+                        unsafe { avx512::pairwise_dot(&acc, &min_weights) },
+                        expected_min
+                    );
                 }
             }
         }
@@ -4382,5 +5849,39 @@ mod tests {
         let ok = [0i16; 16];
         let bad = [0i16; 8];
         copy_sub_sub_add_add_i16(&mut dst, &ok, &ok, &ok, &ok, &bad);
+    }
+
+    #[test]
+    #[should_panic]
+    fn pairwise_dot_panics_on_mismatched_lengths() {
+        let acc = [0i16; 16];
+        let weights = [0i16; 16];
+        let _ = pairwise_dot(&acc, &weights);
+    }
+
+    #[test]
+    #[should_panic]
+    fn pairwise_dot_fast_panics_on_mismatched_lengths() {
+        let acc = [0i16; 16];
+        let weights = [0i16; 4];
+        let _ = pairwise_dot_fast(&acc, &weights);
+    }
+
+    #[test]
+    #[should_panic]
+    fn pairwise_dot_pair_panics_on_mismatched_lengths() {
+        let ok_acc = [0i16; 16];
+        let ok_w = [0i16; 8];
+        let bad_w = [0i16; 4];
+        let _ = pairwise_dot_pair(&ok_acc, &ok_acc, &bad_w, &ok_w);
+    }
+
+    #[test]
+    #[should_panic]
+    fn pairwise_dot_pair_fast_panics_on_mismatched_lengths() {
+        let ok_acc = [0i16; 16];
+        let bad_acc = [0i16; 8];
+        let ok_w = [0i16; 8];
+        let _ = pairwise_dot_pair_fast(&ok_acc, &bad_acc, &ok_w, &ok_w);
     }
 }
