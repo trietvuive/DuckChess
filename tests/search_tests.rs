@@ -1217,3 +1217,61 @@ fn search_with_ponder_suspends_clock_until_hit_including_emergency_and_smp() {
         hit_at.elapsed()
     );
 }
+
+#[test]
+fn search_singular_extensions_keep_pv_tt_and_nnue_sound_on_deep_tactics() {
+    // Deep tactical mate-in-3 and a forcing middlegame position searched to depth 10
+    // (exceeding the depth >= 8 singular extension threshold at interior nodes).
+    let mate3 = from_fen("r1r3k1/5ppp/8/8/Q7/8/5PPP/2R1R1K1 w - - 0 1");
+    for backend in EvalKind::ALL {
+        let mut s = Searcher::with_hash_mb(4);
+        s.set_eval_kind(backend);
+        let res = s.search_simple(
+            &mate3,
+            &SearchLimits {
+                depth: Some(10),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            res.best_move,
+            Some(uci_move(&mate3, "c1c8")),
+            "singular search failed mate-in-3 with {backend}"
+        );
+        assert_eq!(Score::from_raw(res.score), Score::Mate(3));
+        assert!(!res.pv.is_empty());
+        let mut cur = mate3.clone();
+        for mv in &res.pv {
+            assert_legal(&cur, mv);
+            cur = cur.play(mv).unwrap();
+        }
+    }
+
+    // Tactical middlegame (KiwiPete) searched to depth 10 on both backends:
+    // verifies singular extensions + multi-cut + negative extensions produce a legal PV and
+    // leave NNUE incremental evaluation consistent with fresh evaluation.
+    let sharp = from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+    for backend in EvalKind::ALL {
+        let mut s = Searcher::with_hash_mb(4);
+        s.set_eval_kind(backend);
+        let eval_before = s.evaluate(&sharp);
+        let res = s.search_simple(
+            &sharp,
+            &SearchLimits {
+                depth: Some(10),
+                ..Default::default()
+            },
+        );
+        let bm = res.best_move.expect("expected best move at depth 10");
+        assert_legal(&sharp, &bm);
+        assert_eq!(res.depth, 10);
+        assert!(!res.pv.is_empty());
+        assert_eq!(res.pv[0], bm);
+        let mut cur = sharp.clone();
+        for mv in &res.pv {
+            assert_legal(&cur, mv);
+            cur = cur.play(mv).unwrap();
+        }
+        assert_eq!(s.evaluate(&sharp), eval_before);
+    }
+}

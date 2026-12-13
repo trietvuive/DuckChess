@@ -1,6 +1,7 @@
 //! Negamax search with alpha-beta pruning, PVS, logarithmic LMR, RFP, razoring,
 //! IIR, LMP, futility pruning, SEE pruning, null-move pruning, staged TT move,
-//! incremental NNUE evaluation, and quiescence search.
+//! singular extensions, multi-cut, negative extensions, incremental NNUE
+//! evaluation, and quiescence search.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -80,6 +81,9 @@ pub(super) struct SearchWorker {
     pub(super) pv: PvTable,
     pub(super) eval_stack: [i32; MAX_PLY + 2],
     pub(super) move_stack: [Option<PrevMove>; MAX_PLY + 2],
+    pub(super) excluded_moves: [PackedMove; MAX_PLY + 2],
+    pub(super) singular_exts: [u8; MAX_PLY + 2],
+    pub(super) root_depth: i32,
     pub(super) plies_from_null: [usize; MAX_PLY + 2],
     pub(super) hash_stack: Vec<u64>,
     pub(super) root_history_len: usize,
@@ -160,6 +164,9 @@ impl SearchWorker {
             pv: PvTable::new(),
             eval_stack: [EVAL_NONE; MAX_PLY + 2],
             move_stack: [None; MAX_PLY + 2],
+            excluded_moves: [PackedMove::NONE; MAX_PLY + 2],
+            singular_exts: [0; MAX_PLY + 2],
+            root_depth: 0,
             plies_from_null,
             hash_stack,
             root_history_len,
@@ -383,6 +390,8 @@ impl SearchWorker {
         self.killers.clear_ply(1);
         self.move_stack[0] = None;
         self.plies_from_null[0] = self.root_history_len;
+        self.singular_exts[0] = 0;
+        self.root_depth = depth;
         if self.poll_limits() {
             return RootOutcome {
                 best_move: None,
@@ -469,6 +478,7 @@ impl SearchWorker {
             self.hash_stack.push(child_hash);
             self.move_stack[0] = Some(prev_move_of(side, &mv));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
+            self.singular_exts[1] = 0;
             self.push_nnue_move(pos, &mv);
 
             let score = if i == 0 {
@@ -608,6 +618,8 @@ impl SearchWorker {
         let side = pos.turn();
         self.move_stack[0] = None;
         self.plies_from_null[0] = self.root_history_len;
+        self.singular_exts[0] = 0;
+        self.root_depth = depth;
         self.eval_stack[0] = if pos.is_check() {
             EVAL_NONE
         } else {
@@ -633,6 +645,7 @@ impl SearchWorker {
             self.hash_stack.push(child_hash);
             self.move_stack[0] = Some(prev_move_of(side, mv));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
+            self.singular_exts[1] = 0;
             self.push_nnue_move(pos, mv);
 
             // Fast null-window scout: checks whether `score(mv) >= threshold`.
@@ -737,12 +750,19 @@ impl SearchWorker {
             return self.evaluate_current(pos);
         }
 
-        if in_check && ply + 1 < MAX_PLY {
+        let excluded_move = self.excluded_moves[ply];
+        let in_excluded = !excluded_move.is_none();
+
+        if in_check && !in_excluded && ply + 1 < MAX_PLY {
             depth += 1;
         }
 
-        // Single TT probe per node (reused directly if dropping into quiescence).
-        let tt_entry = self.tt.probe(hash);
+        // Single TT probe per node (skipped during singular verification searches).
+        let tt_entry = if in_excluded {
+            None
+        } else {
+            self.tt.probe(hash)
+        };
         let tt_move = tt_entry.map_or(PackedMove::NONE, |e| e.best_move);
 
         if depth <= 0 {
@@ -750,7 +770,7 @@ impl SearchWorker {
                 .quiescence_inner(pos, alpha, beta, ply, is_pv, hash, in_check, tt_entry, None);
         }
 
-        let allow_tt_score = pos.halfmoves() < 80;
+        let allow_tt_score = !in_excluded && pos.halfmoves() < 80;
         if !is_pv
             && ply > 0
             && allow_tt_score
@@ -817,6 +837,7 @@ impl SearchWorker {
         // Reverse Futility Pruning (RFP): static eval far above beta at shallow non-PV nodes.
         if !is_pv
             && !in_check
+            && !in_excluded
             && !stalemate_risk
             && depth <= 7
             && beta.abs() < MATE_THRESHOLD
@@ -829,7 +850,13 @@ impl SearchWorker {
         }
 
         // Razoring: static eval far below alpha at depth <= 2 -> verify with qsearch.
-        if !is_pv && !in_check && !stalemate_risk && depth <= 2 && alpha.abs() < MATE_THRESHOLD {
+        if !is_pv
+            && !in_check
+            && !in_excluded
+            && !stalemate_risk
+            && depth <= 2
+            && alpha.abs() < MATE_THRESHOLD
+        {
             let razor_margin = (150 + 175 * depth) * self.margin_scale;
             if eval + razor_margin <= alpha {
                 let qscore = self.quiescence_inner(
@@ -852,9 +879,10 @@ impl SearchWorker {
             }
         }
 
-        // Null-move pruning (skip in PV, in check, consecutive null moves, or pawn-only endgames).
+        // Null-move pruning (skip in PV, in check, excluded searches, consecutive null moves, or pawn-only endgames).
         if !is_pv
             && !in_check
+            && !in_excluded
             && allow_null
             && depth >= 3
             && ply > 0
@@ -870,6 +898,7 @@ impl SearchWorker {
             self.hash_stack.push(null_hash);
             self.move_stack[ply] = None;
             self.plies_from_null[ply + 1] = 0;
+            self.singular_exts[ply + 1] = self.singular_exts[ply];
             self.push_nnue_null();
 
             let null_score = -self.negamax(
@@ -898,7 +927,7 @@ impl SearchWorker {
         }
 
         // Internal Iterative Reductions (IIR): reduce depth when no TT move is available.
-        if depth >= 4 && tt_move.is_none() {
+        if !in_excluded && depth >= 4 && tt_move.is_none() {
             depth -= 1;
         }
 
@@ -925,11 +954,63 @@ impl SearchWorker {
         let mut quiet_searched = 0usize;
 
         // Stage 1: Try the TT move first (avoiding legal_moves + score_moves on TT cutoffs).
-        let searched_tt_mv = tt_move.to_move(pos);
+        let searched_tt_mv = if in_excluded {
+            None
+        } else {
+            tt_move.to_move(pos)
+        };
         if let Some(ref mv) = searched_tt_mv {
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
             let packed = PackedMove::from_move(mv);
 
+            // Singular Extensions (+ Multi-Cut & Negative Extensions) on the Stage-1 TT move.
+            let mut extension = 0i32;
+            let mut added_singular_ext = 0u8;
+            if !in_check
+                && !in_excluded
+                && ply > 0
+                && ply + 1 < MAX_PLY
+                && depth >= 8
+                && allow_tt_score
+                && let Some(entry) = tt_entry
+                && i32::from(entry.depth) >= depth - 3
+                && entry.flag != TTFlag::UpperBound
+            {
+                let tt_score = score_from_tt(entry.score, ply);
+                if tt_score.abs() < MATE_THRESHOLD {
+                    let s_beta =
+                        (tt_score - 3 * depth * self.margin_scale).max(-MATE_THRESHOLD + 1);
+                    let s_depth = (depth - 1) / 2;
+
+                    let saved_eval = self.eval_stack[ply];
+                    self.excluded_moves[ply] = packed;
+                    let s_score = self.negamax(pos, s_depth, s_beta - 1, s_beta, ply, false, true);
+                    self.excluded_moves[ply] = PackedMove::NONE;
+                    self.eval_stack[ply] = saved_eval;
+                    self.pv.clear_ply(ply);
+                    self.killers.clear_ply(ply + 1);
+
+                    if self.aborted {
+                        return 0;
+                    }
+
+                    let max_ext_ply = (self.root_depth.max(1) as usize).saturating_mul(2);
+                    if s_score < s_beta {
+                        if ply < max_ext_ply && self.singular_exts[ply] < 4 {
+                            extension = 1;
+                            added_singular_ext = 1;
+                        }
+                    } else if s_beta >= beta {
+                        // Multi-Cut: an alternative move also beats beta.
+                        return s_beta;
+                    } else if tt_score >= beta || tt_score <= alpha {
+                        // Negative extension: TT move is not singular at a clear fail-high or fail-low.
+                        extension = -1;
+                    }
+                }
+            }
+
+            let new_depth = (depth - 1 + extension).max(0);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
             let child_hash = position_hash(&child_pos);
@@ -937,9 +1018,10 @@ impl SearchWorker {
             self.hash_stack.push(child_hash);
             self.move_stack[ply] = Some(prev_move_of(side, mv));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
+            self.singular_exts[ply + 1] = self.singular_exts[ply] + added_singular_ext;
             self.push_nnue_move(pos, mv);
 
-            let score = -self.negamax(&child_pos, depth - 1, -beta, -alpha, ply + 1, is_pv, true);
+            let score = -self.negamax(&child_pos, new_depth, -beta, -alpha, ply + 1, is_pv, true);
 
             self.pop_nnue();
             self.hash_stack.pop();
@@ -1016,6 +1098,9 @@ impl SearchWorker {
         if let Some(ref tt_mv) = searched_tt_mv
             && let Some(pos_idx) = legals.iter().position(|m| m == tt_mv)
         {
+            legals.swap_remove(pos_idx);
+        }
+        if in_excluded && let Some(pos_idx) = legals.iter().position(|m| excluded_move.matches(m)) {
             legals.swap_remove(pos_idx);
         }
 
@@ -1103,6 +1188,7 @@ impl SearchWorker {
             self.hash_stack.push(child_hash);
             self.move_stack[ply] = Some(prev_move_of(side, mv));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
+            self.singular_exts[ply + 1] = self.singular_exts[ply];
             self.push_nnue_move(pos, mv);
 
             let score = if moves_searched == 0 {
@@ -1237,6 +1323,16 @@ impl SearchWorker {
                 tried_captures[capture_count] = i;
                 capture_count += 1;
             }
+        }
+
+        if moves_searched == 0 {
+            return if in_excluded {
+                alpha0
+            } else if in_check {
+                -MATE_SCORE + ply as i32
+            } else {
+                DRAW_SCORE
+            };
         }
 
         let flag = if best_score >= beta {
@@ -1593,6 +1689,110 @@ mod tests {
     use shakmaty::Square;
 
     use super::*;
+
+    #[test]
+    fn excluded_search_preserves_tt_stacks_and_handles_single_legal_move() {
+        use shakmaty::{CastlingMode, fen::Fen, uci::UciMove};
+
+        // Position where White has a clearly winning capture (Rxd5) plus quiet moves.
+        let pos: Chess = "4k3/8/8/3q4/8/8/3R4/4K3 w - - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let pos_hash = position_hash(&pos);
+        let rxd5 = "d2d5".parse::<UciMove>().unwrap().to_move(&pos).unwrap();
+        let rxd5_packed = PackedMove::from_move(&rxd5);
+
+        let tt = Arc::new(TranspositionTable::new(1));
+        // Seed a sentinel TT entry that excluded search MUST NOT probe for cutoffs or overwrite.
+        tt.store(pos_hash, rxd5_packed, 9, 1234, Some(50), TTFlag::Exact);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let nodes = Arc::new(AtomicU64::new(0));
+        let mut w = SearchWorker::new(
+            Arc::clone(&tt),
+            Evaluator::new(),
+            &pos,
+            &[],
+            pos_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            nodes,
+        );
+
+        w.hash_stack.push(pos_hash);
+        w.plies_from_null[1] = 0;
+        let eval_before = w.evaluate_raw(&pos);
+        let keys_before = w.corr_hash_stack.current_keys(&pos);
+        let stack_len_before = w.hash_stack.len();
+
+        w.excluded_moves[1] = rxd5_packed;
+        let s_score = w.negamax(&pos, 3, -500, -499, 1, false, true);
+        w.excluded_moves[1] = PackedMove::NONE;
+
+        assert_eq!(w.hash_stack.len(), stack_len_before);
+        assert_eq!(
+            w.evaluate_raw(&pos),
+            eval_before,
+            "NNUE accumulator must remain intact after excluded search"
+        );
+        assert_eq!(
+            w.corr_hash_stack.current_keys(&pos),
+            keys_before,
+            "CorrHashStack must remain intact after excluded search"
+        );
+        assert!(
+            s_score < 0,
+            "excluded search without Rxd5 should score below 0, got {s_score}"
+        );
+        let entry = tt.probe(pos_hash).expect("sentinel TT entry");
+        assert_eq!(entry.best_move, rxd5_packed);
+        assert_eq!(entry.depth, 9);
+        assert_eq!(entry.score, 1234);
+        assert_eq!(entry.flag, TTFlag::Exact);
+
+        // Single legal move excluded: must return alpha0 cleanly without panicking.
+        let forced: Chess = "7k/4Q3/6K1/8/8/8/8/8 b - - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let only_mv = forced.legal_moves()[0].clone();
+        let forced_hash = position_hash(&forced);
+        let mut w2 = SearchWorker::new(
+            Arc::new(TranspositionTable::new(1)),
+            Evaluator::new(),
+            &forced,
+            &[],
+            forced_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        );
+        w2.hash_stack.push(forced_hash);
+        w2.plies_from_null[1] = 0;
+        w2.excluded_moves[1] = PackedMove::from_move(&only_mv);
+        let only_score = w2.negamax(&forced, 3, -200, -199, 1, false, true);
+        w2.excluded_moves[1] = PackedMove::NONE;
+        assert_eq!(only_score, -200);
+    }
 
     #[test]
     fn repetition_scan_never_crosses_null_move_boundary() {
