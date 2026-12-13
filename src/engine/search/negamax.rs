@@ -18,6 +18,7 @@ use crate::engine::position_hash;
 use crate::engine::tt::{PackedMove, TTEntry, TTFlag, TranspositionTable};
 
 use super::corrhist::{CorrHashStack, CorrKeys, CorrectionHistory};
+use super::movegen::generate_captures_not_in_check;
 use super::ordering::{
     CaptureHistory, ContHistory, CounterMoveTable, HistoryTable, KillerMoves, MAX_MOVES, PrevMove,
     captured_role, history_bonus, pick_next_move, promotion_role, score_moves, score_tactical_move,
@@ -1492,13 +1493,14 @@ impl SearchWorker {
         }
 
         // Fast tactical generation: when not in check and no pawns are on the pre-promotion
-        // rank, `capture_moves()` yields the exact set of tactical moves without generating quiets.
+        // rank, `generate_captures_not_in_check()` yields the exact set of legal captures
+        // directly from bitboards without generating quiet or castling moves.
         let legals = if let Some(legals) = precomputed_legals {
             legals
         } else if in_check || has_promoting_pawn(pos) {
             pos.legal_moves()
         } else {
-            pos.capture_moves()
+            generate_captures_not_in_check(pos)
         };
         if in_check && legals.is_empty() {
             return -MATE_SCORE + ply as i32;
