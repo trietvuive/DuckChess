@@ -4,8 +4,9 @@
 //! updates are simple stack copies with zero heap allocations. Exact [`Move`]
 //! vectors are materialized only when reporting completed root iterations.
 
-use shakmaty::{Chess, Move, Position};
+use shakmaty::Move;
 
+use crate::engine::board::FastPos;
 use crate::engine::tt::PackedMove;
 
 use super::types::MAX_PLY;
@@ -50,16 +51,17 @@ impl PvTable {
     }
 
     /// Reconstruct the legal root PV line starting from `root_pos`.
-    pub(super) fn root_pv(&self, root_pos: &Chess) -> Vec<Move> {
+    pub(super) fn root_pv(&self, root_pos: &FastPos) -> Vec<Move> {
         let len = self.lengths[0];
         let mut out = Vec::with_capacity(len);
         let mut cur = root_pos.clone();
         for &packed in &self.table[0][..len] {
-            let Some(mv) = packed.to_move(&cur) else {
+            let Some(mv) = cur.decode_packed_move(packed) else {
                 break;
             };
-            cur.play_unchecked(&mv);
-            out.push(mv);
+            let sm = mv.to_shakmaty(&cur);
+            cur.make_move(mv);
+            out.push(sm);
         }
         out
     }

@@ -8,6 +8,8 @@ use std::str::FromStr;
 
 use shakmaty::{Bitboard, Chess, Color, File, Position, Rank, Role, Square};
 
+use crate::engine::board::FastPos;
+
 /// Upper bound on static evaluation magnitude (centipawns), well below mate scores.
 pub const MAX_EVAL: i32 = 20_000;
 
@@ -138,6 +140,21 @@ impl Evaluator {
         adjust_endgame(pos, raw)
     }
 
+    /// Static evaluation with endgame draw scaling applied, without 50-move
+    /// (`halfmoves`) dampening, evaluated directly on a [`FastPos`].
+    #[must_use]
+    #[inline]
+    pub(crate) fn evaluate_raw_fast(&self, pos: &FastPos) -> i32 {
+        if pos.is_insufficient_material() {
+            return 0;
+        }
+        let raw = match self.backend {
+            EvalKind::Nnue => nnue::evaluate_fast(pos),
+            EvalKind::Material => material::evaluate_fast(pos),
+        };
+        adjust_endgame_fast(pos, raw)
+    }
+
     /// Static evaluation in centipawns from the side-to-move perspective.
     ///
     /// Returns `0` for insufficient-material draws, applies theoretical endgame
@@ -185,6 +202,149 @@ pub(crate) fn adjust_endgame(pos: &Chess, raw_score: i32) -> i32 {
     // pieces on the board or no queens/rooks at all, skipping 99% of middlegames.
     if occ <= 6 || (board.queens() | board.rooks()).is_empty() {
         score = scale_endgame_eval(pos, score);
+    }
+
+    score
+}
+
+/// Clamp `raw_score` to `[-MAX_EVAL, MAX_EVAL]` and apply theoretical endgame draw scaling
+/// directly on a [`FastPos`].
+#[must_use]
+#[inline]
+pub(crate) fn adjust_endgame_fast(pos: &FastPos, raw_score: i32) -> i32 {
+    let mut score = raw_score.clamp(-MAX_EVAL, MAX_EVAL);
+    if score == 0 {
+        return 0;
+    }
+
+    let occ = pos.piece_count();
+    if occ <= 6 || (pos.queens() | pos.rooks()).is_empty() {
+        score = scale_endgame_eval_fast(pos, score);
+    }
+
+    score
+}
+
+#[cold]
+fn scale_endgame_eval_fast(pos: &FastPos, mut score: i32) -> i32 {
+    let strong = if score > 0 { pos.turn() } else { !pos.turn() };
+    let strong_bb = pos.by_color(strong);
+
+    if (pos.queens() & strong_bb).is_empty() {
+        let weak = !strong;
+        let weak_bb = pos.by_color(weak);
+
+        let s_pawns_bb = pos.pawns() & strong_bb;
+        let s_pawns = s_pawns_bb.count();
+        let s_knights = (pos.knights() & strong_bb).count();
+        let s_bishops_bb = pos.bishops() & strong_bb;
+        let s_bishops = s_bishops_bb.count();
+        let s_rooks = (pos.rooks() & strong_bb).count();
+        let s_minors = s_knights + s_bishops;
+
+        let w_pawns = (pos.pawns() & weak_bb).count();
+        let w_knights = (pos.knights() & weak_bb).count();
+        let w_bishops = (pos.bishops() & weak_bb).count();
+        let w_rooks = (pos.rooks() & weak_bb).count();
+        let w_queens = (pos.queens() & weak_bb).count();
+        let w_minors = w_knights + w_bishops;
+
+        if s_pawns == 0 && s_knights == 2 && s_bishops == 0 && s_rooks == 0 && weak_bb.count() == 1
+        {
+            score /= 32;
+        } else if s_knights == 0
+            && s_rooks == 0
+            && s_pawns >= 1
+            && weak_bb.count() == 1
+            && let Some(weak_king) = pos.king_of(weak)
+        {
+            let all_a = (s_pawns_bb & !Bitboard::from_file(File::A)).is_empty();
+            let all_h = (s_pawns_bb & !Bitboard::from_file(File::H)).is_empty();
+            if all_a || all_h {
+                let corner = match (strong, all_a) {
+                    (Color::White, true) => Square::A8,
+                    (Color::White, false) => Square::H8,
+                    (Color::Black, true) => Square::A1,
+                    (Color::Black, false) => Square::H1,
+                };
+                let king_dist = weak_king.distance(corner);
+
+                let min_pawn_dist = s_pawns_bb
+                    .into_iter()
+                    .map(|sq| {
+                        let d = sq.distance(corner);
+                        let on_start = (strong == Color::White && sq.rank() == Rank::Second)
+                            || (strong == Color::Black && sq.rank() == Rank::Seventh);
+                        d.saturating_sub(u32::from(on_start))
+                    })
+                    .min()
+                    .unwrap_or(0);
+
+                if s_bishops == 0 {
+                    if king_dist == 0
+                        || (king_dist == 1 && !(pos.turn() == strong && min_pawn_dist == 1))
+                    {
+                        score /= 32;
+                    }
+                } else {
+                    let single_color_bishops = (s_bishops_bb & Bitboard::LIGHT_SQUARES).is_empty()
+                        || (s_bishops_bb & Bitboard::DARK_SQUARES).is_empty();
+                    let bishop_is_light = (s_bishops_bb & Bitboard::DARK_SQUARES).is_empty();
+                    let corner_is_light = Bitboard::LIGHT_SQUARES.contains(corner);
+
+                    if single_color_bishops && bishop_is_light != corner_is_light {
+                        let tempo = u32::from(pos.turn() == strong);
+                        let can_reach_corner = if king_dist == 0 {
+                            true
+                        } else if king_dist == 1 {
+                            !(pos.turn() == strong && min_pawn_dist == 1)
+                        } else {
+                            let sk_dist = pos
+                                .king_of(strong)
+                                .map_or(u32::MAX, |sk| sk.distance(corner));
+                            king_dist + tempo <= min_pawn_dist && king_dist + tempo < sk_dist
+                        };
+                        if can_reach_corner {
+                            score /= 32;
+                        }
+                    }
+                }
+            }
+        } else if s_pawns == 0
+            && s_rooks == 0
+            && w_pawns == 0
+            && w_rooks == 0
+            && w_queens == 0
+            && s_minors <= 2
+            && w_minors >= 1
+        {
+            let strong_bishop_pair = s_bishops >= 2
+                && !(s_bishops_bb & Bitboard::LIGHT_SQUARES).is_empty()
+                && !(s_bishops_bb & Bitboard::DARK_SQUARES).is_empty();
+            let is_winning_kbb_vs_kn =
+                strong_bishop_pair && s_knights == 0 && w_knights == 1 && w_bishops == 0;
+            if !is_winning_kbb_vs_kn {
+                score /= 16;
+            }
+        } else if s_pawns == 0
+            && w_pawns == 0
+            && w_queens == 0
+            && ((s_rooks == 1 && s_minors == 0 && w_rooks == 0 && w_minors == 1)
+                || (s_rooks == 1 && s_minors == 1 && w_rooks == 1 && w_minors == 0))
+        {
+            score /= 6;
+        } else if w_queens == 0
+            && s_rooks == 0
+            && w_rooks == 0
+            && s_knights == 0
+            && w_knights == 0
+            && s_bishops == 1
+            && w_bishops == 1
+            && (pos.bishops() & Bitboard::LIGHT_SQUARES).count() == 1
+            && s_pawns.abs_diff(w_pawns) <= 2
+        {
+            score = ((i64::from(score) * 5) / 8) as i32;
+        }
     }
 
     score

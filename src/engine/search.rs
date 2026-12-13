@@ -1,6 +1,6 @@
 //! Search: iterative deepening, negamax (alpha-beta), PVS, LMR, NMP, SEE, quiescence, and Lazy SMP.
 
-mod corrhist;
+pub(crate) mod corrhist;
 mod movegen;
 mod negamax;
 mod ordering;
@@ -8,6 +8,7 @@ mod pv;
 mod searcher;
 mod see;
 mod types;
+#[cfg(test)]
 mod zobrist;
 
 pub use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB};

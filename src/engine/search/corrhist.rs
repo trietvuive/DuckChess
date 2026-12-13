@@ -6,13 +6,16 @@
 //! non-pawn hash). Applied after probing the transposition table and before rule-50
 //! dampening so TT `static_eval` always stores raw, un-corrected evaluations.
 
-use shakmaty::{Bitboard, Board, CastlingSide, Chess, Color, Move, Position, Role, Square};
+use shakmaty::Color;
+#[cfg(test)]
+use shakmaty::{Bitboard, Board, CastlingSide, Chess, Move, Position, Role, Square};
 
+#[cfg(test)]
 use super::types::MAX_PLY;
 
 /// Number of buckets per correction history table (power of two for fast masking).
-pub(super) const CORRHIST_SIZE: usize = 16_384;
-const CORRHIST_MASK: usize = CORRHIST_SIZE - 1;
+pub(crate) const CORRHIST_SIZE: usize = 16_384;
+pub(crate) const CORRHIST_MASK: usize = CORRHIST_SIZE - 1;
 
 /// Fixed-point grain for normalized correction entries (`128` units = `1` normalized cp).
 const CORRHIST_GRAIN: i32 = 128;
@@ -28,11 +31,12 @@ const CORRHIST_MAX_BONUS: i32 = CORRHIST_MAX / 4;
 const MAX_CORRECTION_NORM: i32 = 256;
 
 /// Capacity of [`CorrHashStack`] covering full negamax + quiescence depth.
+#[cfg(test)]
 const HASH_STACK_CAP: usize = MAX_PLY + 8;
 
 /// Compile-time Zobrist keys for `[color][role][square]`, covering
 /// `Pawn (0)`, `Knight (1)`, `Bishop (2)`, `Rook (3)`, `Queen (4)`.
-const PSQ_KEYS: [[[u64; 64]; 5]; 2] = generate_psq_keys();
+pub(crate) const PSQ_KEYS: [[[u64; 64]; 5]; 2] = generate_psq_keys();
 
 const fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -69,6 +73,7 @@ const fn color_idx(color: Color) -> usize {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn xor_bitboard(bb: Bitboard, keys: &[u64; 64]) -> u64 {
     let mut h = 0u64;
@@ -79,18 +84,20 @@ fn xor_bitboard(bb: Bitboard, keys: &[u64; 64]) -> u64 {
 }
 
 /// Fast Zobrist hash of white and black pawn placement (independent of non-pawns, kings, and turn).
+#[cfg(test)]
 #[must_use]
 #[inline]
-pub(super) fn pawn_hash(board: &Board) -> u64 {
+pub(crate) fn pawn_hash(board: &Board) -> u64 {
     let pawns = board.pawns();
     xor_bitboard(pawns & board.white(), &PSQ_KEYS[0][0])
         ^ xor_bitboard(pawns & board.black(), &PSQ_KEYS[1][0])
 }
 
 /// Fast Zobrist hashes `(white_non_pawn, black_non_pawn)` of non-pawn, non-king pieces per color.
+#[cfg(test)]
 #[must_use]
 #[inline]
-pub(super) fn non_pawn_hashes(board: &Board) -> (u64, u64) {
+pub(crate) fn non_pawn_hashes(board: &Board) -> (u64, u64) {
     let white = board.white();
     let black = board.black();
     let knights = board.knights();
@@ -113,12 +120,13 @@ pub(super) fn non_pawn_hashes(board: &Board) -> (u64, u64) {
 
 /// Precomputed correction-history bucket indices for a board position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CorrKeys {
-    pub(super) pawn: usize,
-    pub(super) white_np: usize,
-    pub(super) black_np: usize,
+pub(crate) struct CorrKeys {
+    pub(crate) pawn: usize,
+    pub(crate) white_np: usize,
+    pub(crate) black_np: usize,
 }
 
+#[cfg(test)]
 impl CorrKeys {
     /// Compute masked table indices from scratch by scanning bitboards.
     #[must_use]
@@ -135,12 +143,14 @@ impl CorrKeys {
 }
 
 /// Full 64-bit structural hashes stored per ply in [`CorrHashStack`].
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CorrHashes {
     pawn: u64,
     non_pawn: [u64; 2],
 }
 
+#[cfg(test)]
 impl CorrHashes {
     #[inline]
     fn from_board(board: &Board) -> Self {
@@ -216,13 +226,16 @@ impl CorrHashes {
 
 /// L1-resident O(1) incremental stack of pawn and non-pawn hashes synchronized with
 /// `SearchWorker` move push/pop operations (3.2 KiB total).
+#[cfg(test)]
 pub(super) struct CorrHashStack {
     entries: [CorrHashes; HASH_STACK_CAP],
     ply: usize,
 }
 
+#[cfg(test)]
 impl CorrHashStack {
     /// Create an empty stack (must be initialized via [`Self::reset`] before evaluation).
+    #[allow(dead_code)]
     #[must_use]
     pub(super) const fn empty() -> Self {
         Self {
@@ -244,6 +257,7 @@ impl CorrHashStack {
     }
 
     /// Reset the stack to ply 0 with `root_pos`'s structural hashes.
+    #[allow(dead_code)]
     pub(super) fn reset(&mut self, root_pos: &Chess) {
         self.entries[0] = CorrHashes::from_board(root_pos.board());
         self.ply = 0;
@@ -821,10 +835,15 @@ mod tests {
             nodes,
         ));
 
+        let mut fast_pos = crate::engine::board::FastPos::from_chess(&pos);
         let root_moves: Vec<_> = pos.legal_moves().into_iter().collect();
+        let root_fast_moves: Vec<_> = root_moves
+            .iter()
+            .map(crate::engine::board::FastMove::from_shakmaty)
+            .collect();
         let _outcome = worker.search_root(
-            &pos,
-            &root_moves,
+            &mut fast_pos,
+            &root_fast_moves,
             &[],
             3,
             Window {

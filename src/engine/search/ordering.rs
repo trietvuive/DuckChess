@@ -2,12 +2,17 @@
 //! compact killer moves, countermoves, gravity quiet history, and 1-ply/2-ply
 //! continuation history.
 
-use shakmaty::{Chess, Color, Move, MoveList, Position, Role, Square};
+#[cfg(test)]
+use shakmaty::{Chess, Move, MoveList, Position};
+use shakmaty::{Color, Role, Square};
 
+use crate::engine::board::{FastMove, FastMoveList, FastPos};
 use crate::engine::eval::piece_value;
 use crate::engine::tt::PackedMove;
 
+#[cfg(test)]
 use super::see::see_ge;
+use super::see::see_ge_fast;
 use super::types::MAX_PLY;
 
 pub(super) const MAX_MOVES: usize = 256;
@@ -185,6 +190,7 @@ impl HistoryTable {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn update(&mut self, color: Color, mv: &Move, delta: i32) {
         let Some(from) = mv.from() else {
@@ -194,12 +200,24 @@ impl HistoryTable {
         apply_gravity(entry, delta);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn get(&self, color: Color, mv: &Move) -> i32 {
         let Some(from) = mv.from() else {
             return 0;
         };
         i32::from(self.table[color_idx(color)][from as usize][mv.to() as usize])
+    }
+
+    #[inline]
+    pub(super) fn update_fast(&mut self, color: Color, mv: FastMove, delta: i32) {
+        let entry = &mut self.table[color_idx(color)][mv.from() as usize][mv.to() as usize];
+        apply_gravity(entry, delta);
+    }
+
+    #[inline]
+    pub(super) fn get_fast(&self, color: Color, mv: FastMove) -> i32 {
+        i32::from(self.table[color_idx(color)][mv.from() as usize][mv.to() as usize])
     }
 }
 
@@ -255,6 +273,7 @@ impl ContHistory {
         Some(&self.table[Self::slot(cur_color, prev_color, prev_role, prev_to)])
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn get(&self, cur_color: Color, prev: Option<PrevMove>, mv: &Move) -> i32 {
         let Some(sub) = self.subtable(cur_color, prev) else {
@@ -263,6 +282,7 @@ impl ContHistory {
         i32::from(sub[role_idx(mv.role())][mv.to() as usize])
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn update(
         &mut self,
@@ -276,6 +296,37 @@ impl ContHistory {
         };
         let slot = Self::slot(cur_color, prev_color, prev_role, prev_to);
         let entry = &mut self.table[slot][role_idx(mv.role())][mv.to() as usize];
+        apply_gravity(entry, delta);
+    }
+
+    #[inline]
+    pub(super) fn get_fast(
+        &self,
+        cur_color: Color,
+        prev: Option<PrevMove>,
+        role: Role,
+        to: Square,
+    ) -> i32 {
+        let Some(sub) = self.subtable(cur_color, prev) else {
+            return 0;
+        };
+        i32::from(sub[role_idx(role)][to as usize])
+    }
+
+    #[inline]
+    pub(super) fn update_fast(
+        &mut self,
+        cur_color: Color,
+        prev: Option<PrevMove>,
+        role: Role,
+        to: Square,
+        delta: i32,
+    ) {
+        let Some((prev_color, prev_role, prev_to)) = prev else {
+            return;
+        };
+        let slot = Self::slot(cur_color, prev_color, prev_role, prev_to);
+        let entry = &mut self.table[slot][role_idx(role)][to as usize];
         apply_gravity(entry, delta);
     }
 }
@@ -315,6 +366,7 @@ impl CaptureHistory {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn update(&mut self, color: Color, mv: &Move, delta: i32) {
         let Some(victim) = captured_role(mv) else {
@@ -325,6 +377,7 @@ impl CaptureHistory {
         apply_gravity(entry, delta);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn get(&self, color: Color, mv: &Move) -> i32 {
         let Some(victim) = captured_role(mv) else {
@@ -334,9 +387,29 @@ impl CaptureHistory {
             self.table[color_idx(color)][role_idx(mv.role())][mv.to() as usize][role_idx(victim)],
         )
     }
+
+    #[inline]
+    pub(super) fn update_fast(
+        &mut self,
+        color: Color,
+        attacker: Role,
+        to: Square,
+        victim: Role,
+        delta: i32,
+    ) {
+        let entry =
+            &mut self.table[color_idx(color)][role_idx(attacker)][to as usize][role_idx(victim)];
+        apply_gravity(entry, delta);
+    }
+
+    #[inline]
+    pub(super) fn get_fast(&self, color: Color, attacker: Role, to: Square, victim: Role) -> i32 {
+        i32::from(self.table[color_idx(color)][role_idx(attacker)][to as usize][role_idx(victim)])
+    }
 }
 
 /// Role captured by `mv` (including en passant pawns).
+#[cfg(test)]
 #[inline]
 pub(super) const fn captured_role(mv: &Move) -> Option<Role> {
     match mv {
@@ -347,6 +420,7 @@ pub(super) const fn captured_role(mv: &Move) -> Option<Role> {
 }
 
 /// Role promoted to by `mv`, if any.
+#[cfg(test)]
 #[inline]
 pub(super) const fn promotion_role(mv: &Move) -> Option<Role> {
     match mv {
@@ -355,6 +429,7 @@ pub(super) const fn promotion_role(mv: &Move) -> Option<Role> {
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn mvv_lva(mv: &Move) -> i32 {
     let victim = match captured_role(mv) {
@@ -369,6 +444,7 @@ pub(super) fn mvv_lva(mv: &Move) -> i32 {
 ///
 /// Captures are split via [`see_ge`] into good captures (above killers) and bad
 /// captures (below quiet moves).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn score_moves(
     pos: &Chess,
@@ -427,6 +503,8 @@ pub(super) fn score_moves(
 }
 
 /// Score a tactical move for quiescence search.
+#[cfg(test)]
+#[allow(dead_code)]
 #[inline]
 pub(super) fn score_tactical_move(
     mv: &Move,
@@ -452,8 +530,128 @@ pub(super) fn score_tactical_move(
 }
 
 /// Incremental selection sort: swap the highest-scoring move in `start..count` into `start`.
+#[cfg(test)]
+#[allow(dead_code)]
 #[inline]
 pub(super) fn pick_next_move(legals: &mut MoveList, scores: &mut [i32; MAX_MOVES], start: usize) {
+    let count = legals.len().min(MAX_MOVES);
+    let mut best_idx = start;
+    let mut best_score = scores[start];
+    for (i, &score) in scores.iter().enumerate().take(count).skip(start + 1) {
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+    if best_idx != start {
+        legals.swap(start, best_idx);
+        scores.swap(start, best_idx);
+    }
+}
+
+#[inline]
+pub(super) fn mvv_lva_fast(pos: &FastPos, mv: FastMove) -> i32 {
+    let victim = pos.captured_role(mv).map_or(0, piece_value);
+    let attacker = piece_value(pos.moved_role(mv));
+    victim * 10 - attacker
+}
+
+/// Score all moves in `legals` directly on [`FastPos`] without heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn score_moves_fast(
+    pos: &FastPos,
+    legals: &FastMoveList,
+    scores: &mut [i32; MAX_MOVES],
+    tt_move: PackedMove,
+    ply: usize,
+    killers: &KillerMoves,
+    countermove: PackedMove,
+    history: &HistoryTable,
+    cont_history: &ContHistory,
+    prev1: Option<PrevMove>,
+    prev2: Option<PrevMove>,
+    capture_history: &CaptureHistory,
+) {
+    let color = pos.turn();
+    let sub1 = cont_history.subtable(color, prev1);
+    let sub2 = cont_history.subtable(color, prev2);
+    let count = legals.len().min(MAX_MOVES);
+    for i in 0..count {
+        let mv = legals[i];
+        let packed = mv.to_packed();
+        scores[i] = if !tt_move.is_none() && packed == tt_move {
+            TT_MOVE_SCORE
+        } else if let Some(promo) = mv.promotion_role() {
+            if mv.is_capture() {
+                if see_ge_fast(pos, mv, 0) {
+                    CAPTURE_PROMO_BASE + piece_value(promo) + mvv_lva_fast(pos, mv)
+                } else {
+                    BAD_CAPTURE_BASE + piece_value(promo) + mvv_lva_fast(pos, mv)
+                }
+            } else if promo == Role::Queen {
+                QUIET_PROMO_BASE + piece_value(promo)
+            } else {
+                QUIET_UNDERPROMO_BASE + piece_value(promo)
+            }
+        } else if mv.is_capture() {
+            let cap_hist = pos.captured_role(mv).map_or(0, |victim| {
+                capture_history.get_fast(color, pos.moved_role(mv), mv.to(), victim)
+            });
+            if see_ge_fast(pos, mv, 0) {
+                GOOD_CAPTURE_BASE + mvv_lva_fast(pos, mv) * 16 + cap_hist
+            } else {
+                BAD_CAPTURE_BASE + mvv_lva_fast(pos, mv) + cap_hist / 4
+            }
+        } else if let Some(killer_score) = killers.score(packed, ply) {
+            killer_score
+        } else if !countermove.is_none() && packed == countermove {
+            COUNTERMOVE_SCORE
+        } else {
+            let r = role_idx(pos.moved_role(mv));
+            let to = mv.to() as usize;
+            let c1 = sub1.map_or(0, |t| i32::from(t[r][to]));
+            let c2 = sub2.map_or(0, |t| i32::from(t[r][to]));
+            history.get_fast(color, mv) + c1 + c2
+        };
+    }
+}
+
+/// Score a tactical move for quiescence search directly on [`FastPos`].
+#[inline]
+pub(super) fn score_tactical_move_fast(
+    pos: &FastPos,
+    mv: FastMove,
+    color: Color,
+    tt_move: PackedMove,
+    capture_history: &CaptureHistory,
+) -> i32 {
+    if !tt_move.is_none() && mv.to_packed() == tt_move {
+        TT_MOVE_SCORE
+    } else if let Some(promo) = mv.promotion_role() {
+        if mv.is_capture() {
+            CAPTURE_PROMO_BASE + piece_value(promo) + mvv_lva_fast(pos, mv)
+        } else if promo == Role::Queen {
+            QUIET_PROMO_BASE + piece_value(promo)
+        } else {
+            QUIET_UNDERPROMO_BASE + piece_value(promo)
+        }
+    } else if mv.is_capture() {
+        let cap_hist = pos.captured_role(mv).map_or(0, |victim| {
+            capture_history.get_fast(color, pos.moved_role(mv), mv.to(), victim)
+        });
+        GOOD_CAPTURE_BASE + mvv_lva_fast(pos, mv) * 16 + cap_hist
+    } else {
+        0
+    }
+}
+
+/// Incremental selection sort on [`FastMoveList`].
+#[inline]
+pub(super) fn pick_next_move_fast(
+    legals: &mut FastMoveList,
+    scores: &mut [i32; MAX_MOVES],
+    start: usize,
+) {
     let count = legals.len().min(MAX_MOVES);
     let mut best_idx = start;
     let mut best_score = scores[start];

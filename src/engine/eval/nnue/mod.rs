@@ -30,7 +30,11 @@ use std::sync::LazyLock;
 
 use shakmaty::{Board, CastlingSide, Chess, Color, Move, Position, Role, Square};
 
-use super::{adjust_endgame, apply_rule50_dampening, is_insufficient_material};
+use crate::engine::board::{FastMove, FastPos};
+
+use super::{
+    adjust_endgame, adjust_endgame_fast, apply_rule50_dampening, is_insufficient_material,
+};
 
 /// Number of base `Chess768` features per king bucket (`64 squares x 6 piece types x 2 colors`).
 pub const INPUT_SIZE: usize = 768;
@@ -507,6 +511,48 @@ pub fn evaluate(pos: &Chess) -> i32 {
     WEIGHTS.evaluate(pos)
 }
 
+/// Static NNUE evaluation of a [`FastPos`] from `pos.turn()` in centipawns.
+#[must_use]
+pub(crate) fn evaluate_fast(pos: &FastPos) -> i32 {
+    let w = &*WEIGHTS;
+    let w_king = pos.king_of(Color::White).unwrap_or(Square::E1);
+    let b_king = pos.king_of(Color::Black).unwrap_or(Square::E8);
+    let mut white_features = [0usize; 64];
+    let mut black_features = [0usize; 64];
+    let mut count = 0usize;
+
+    for sq in pos.occupied() {
+        if let Some(piece) = pos.piece_at(sq) {
+            white_features[count] =
+                feature_index(piece.role, piece.color, sq, w_king, Color::White);
+            black_features[count] =
+                feature_index(piece.role, piece.color, sq, b_king, Color::Black);
+            count += 1;
+        }
+    }
+
+    let mut acc = Accumulator {
+        white: [0; HIDDEN_SIZE],
+        black: [0; HIDDEN_SIZE],
+        white_king: w_king,
+        black_king: b_king,
+        piece_count: count as u8,
+    };
+    simd::accumulate_features(
+        &mut acc.white,
+        &w.ft_biases,
+        &w.ft_weights,
+        &white_features[..count],
+    );
+    simd::accumulate_features(
+        &mut acc.black,
+        &w.ft_biases,
+        &w.ft_weights,
+        &black_features[..count],
+    );
+    acc.evaluate_with_weights(w, pos.turn(), output_bucket(count))
+}
+
 /// Number of plies cached incrementally in [`AccumulatorStack`].
 ///
 /// Plies beyond this capacity safely fall back to full-refresh evaluation
@@ -558,13 +604,50 @@ impl FinnyTable {
         weights: &NnueWeights,
         dst: &mut [i16; HIDDEN_SIZE],
     ) {
+        self.refresh_perspective_boards(
+            extract_piece_bitboards(board),
+            board.occupied().count(),
+            perspective,
+            king_sq,
+            weights,
+            dst,
+        );
+    }
+
+    /// Update the Finny slot for `(perspective, king_sq)` directly from `FastPos` bitboards.
+    fn refresh_perspective_fast(
+        &mut self,
+        pos: &FastPos,
+        perspective: Color,
+        king_sq: Square,
+        weights: &NnueWeights,
+        dst: &mut [i16; HIDDEN_SIZE],
+    ) {
+        self.refresh_perspective_boards(
+            pos.piece_bitboards(),
+            pos.piece_count(),
+            perspective,
+            king_sq,
+            weights,
+            dst,
+        );
+    }
+
+    fn refresh_perspective_boards(
+        &mut self,
+        cur_boards: [u64; 12],
+        cur_pieces: usize,
+        perspective: Color,
+        king_sq: Square,
+        weights: &NnueWeights,
+        dst: &mut [i16; HIDDEN_SIZE],
+    ) {
         let p_idx = usize::from(perspective == Color::Black);
         let mirror = should_mirror(king_sq);
         let m_idx = usize::from(mirror);
         let bucket = king_bucket(king_sq, perspective);
 
         let entry = &mut self.entries[p_idx][m_idx][bucket];
-        let cur_boards = extract_piece_bitboards(board);
         let was_empty = entry.boards == [0u64; 12];
 
         let mirror_mask = if mirror { 7 } else { 0 };
@@ -615,7 +698,6 @@ impl FinnyTable {
             }
         }
 
-        let cur_pieces = board.occupied().count();
         if was_empty {
             simd::accumulate_features(
                 &mut entry.acc,
@@ -770,6 +852,51 @@ fn compute_perspective_delta(
 }
 
 #[inline]
+fn compute_perspective_delta_fast(
+    pos: &FastPos,
+    mv: FastMove,
+    king_sq: Square,
+    perspective: Color,
+) -> PerspectiveDelta {
+    let color = pos.turn();
+    let from = mv.from();
+    let to = mv.to();
+    if mv.is_castle() {
+        let side = if mv.is_castle_ks() {
+            CastlingSide::KingSide
+        } else {
+            CastlingSide::QueenSide
+        };
+        let king_to = side.king_to(color);
+        let rook_to = side.rook_to(color);
+        PerspectiveDelta::SubSubAddAdd {
+            sub1: feature_index(Role::King, color, from, king_sq, perspective) as u16,
+            sub2: feature_index(Role::Rook, color, to, king_sq, perspective) as u16,
+            add1: feature_index(Role::King, color, king_to, king_sq, perspective) as u16,
+            add2: feature_index(Role::Rook, color, rook_to, king_sq, perspective) as u16,
+        }
+    } else if mv.is_en_passant() {
+        let cap_sq = Square::from_coords(to.file(), from.rank());
+        PerspectiveDelta::SubSubAdd {
+            sub1: feature_index(Role::Pawn, color, from, king_sq, perspective) as u16,
+            sub2: feature_index(Role::Pawn, !color, cap_sq, king_sq, perspective) as u16,
+            add: feature_index(Role::Pawn, color, to, king_sq, perspective) as u16,
+        }
+    } else {
+        let role = pos.moved_role(mv);
+        let new_role = mv.promotion_role().unwrap_or(role);
+        let sub1 = feature_index(role, color, from, king_sq, perspective) as u16;
+        let add = feature_index(new_role, color, to, king_sq, perspective) as u16;
+        if let Some(cap_role) = pos.captured_role(mv) {
+            let sub2 = feature_index(cap_role, !color, to, king_sq, perspective) as u16;
+            PerspectiveDelta::SubSubAdd { sub1, sub2, add }
+        } else {
+            PerspectiveDelta::SubAdd { sub: sub1, add }
+        }
+    }
+}
+
+#[inline]
 fn apply_perspective_delta(
     dst: &mut [i16; HIDDEN_SIZE],
     src: &[i16; HIDDEN_SIZE],
@@ -885,6 +1012,110 @@ impl AccumulatorStack {
             king_sq: [w_king, b_king],
             delta: [PerspectiveDelta::None, PerspectiveDelta::None],
         };
+    }
+
+    /// Create a new accumulator stack initialized to a [`FastPos`] at ply 0.
+    #[must_use]
+    pub(crate) fn new_fast(pos: &FastPos) -> Self {
+        let w = &*WEIGHTS;
+        let accs = vec![
+            Accumulator {
+                white: [0; HIDDEN_SIZE],
+                black: [0; HIDDEN_SIZE],
+                white_king: Square::E1,
+                black_king: Square::E8,
+                piece_count: 0,
+            };
+            STACK_CAPACITY
+        ]
+        .into_boxed_slice();
+        let plies = vec![PlyMeta::default(); STACK_CAPACITY].into_boxed_slice();
+        let finny = FinnyTable::new(&w.ft_biases);
+
+        let mut stack = Self {
+            accs,
+            plies,
+            finny,
+            ply: 0,
+        };
+        stack.reset_fast(pos);
+        stack
+    }
+
+    /// Reset the stack to ply 0 from `pos`, reusing the warm Finny table cache.
+    pub(crate) fn reset_fast(&mut self, pos: &FastPos) {
+        self.ply = 0;
+        let w_king = pos.king_of(Color::White).unwrap_or(Square::E1);
+        let b_king = pos.king_of(Color::Black).unwrap_or(Square::E8);
+        let w = &*WEIGHTS;
+
+        self.finny
+            .refresh_perspective_fast(pos, Color::White, w_king, w, &mut self.accs[0].white);
+        self.finny
+            .refresh_perspective_fast(pos, Color::Black, b_king, w, &mut self.accs[0].black);
+        self.accs[0].white_king = w_king;
+        self.accs[0].black_king = b_king;
+        self.accs[0].piece_count = pos.piece_count() as u8;
+
+        self.plies[0] = PlyMeta {
+            acc_idx: 0,
+            dirty: [false, false],
+            needs_refresh: [false, false],
+            king_sq: [w_king, b_king],
+            delta: [PerspectiveDelta::None, PerspectiveDelta::None],
+        };
+    }
+
+    /// Record a [`FastMove`] transition from `prev_pos` lazily (O(1), zero SIMD work).
+    #[inline]
+    pub(crate) fn push_move_fast(&mut self, prev_pos: &FastPos, mv: FastMove) {
+        let prev = self.ply;
+        self.ply += 1;
+        if self.ply < STACK_CAPACITY {
+            let parent = self.plies[prev];
+            let color = prev_pos.turn();
+            let mover_idx = usize::from(color == Color::Black);
+
+            debug_assert_eq!(prev_pos.king_of(Color::White), Some(parent.king_sq[0]));
+            debug_assert_eq!(prev_pos.king_of(Color::Black), Some(parent.king_sq[1]));
+
+            let mut king_sq = parent.king_sq;
+            if mv.is_castle() {
+                let side = if mv.is_castle_ks() {
+                    CastlingSide::KingSide
+                } else {
+                    CastlingSide::QueenSide
+                };
+                king_sq[mover_idx] = side.king_to(color);
+            } else if prev_pos.moved_role(mv) == Role::King {
+                king_sq[mover_idx] = mv.to();
+            }
+
+            let mut needs_refresh = [false; 2];
+            if king_sq[mover_idx] != parent.king_sq[mover_idx] {
+                needs_refresh[mover_idx] =
+                    perspective_king_changed(parent.king_sq[mover_idx], king_sq[mover_idx], color);
+            }
+
+            let w_delta = if needs_refresh[0] {
+                PerspectiveDelta::None
+            } else {
+                compute_perspective_delta_fast(prev_pos, mv, king_sq[0], Color::White)
+            };
+            let b_delta = if needs_refresh[1] {
+                PerspectiveDelta::None
+            } else {
+                compute_perspective_delta_fast(prev_pos, mv, king_sq[1], Color::Black)
+            };
+
+            self.plies[self.ply] = PlyMeta {
+                acc_idx: self.ply as u16,
+                dirty: [true, true],
+                needs_refresh,
+                king_sq,
+                delta: [w_delta, b_delta],
+            };
+        }
     }
 
     /// Record a move transition from `prev_pos` lazily (O(1), zero SIMD work).
@@ -1007,6 +1238,30 @@ impl AccumulatorStack {
         adjust_endgame(pos, raw)
     }
 
+    /// Evaluate a [`FastPos`] with endgame draw scaling applied, without 50-move dampening.
+    #[must_use]
+    #[inline]
+    pub(crate) fn evaluate_raw_fast(&mut self, pos: &FastPos) -> i32 {
+        if pos.is_insufficient_material() {
+            return 0;
+        }
+        let raw = if self.ply >= STACK_CAPACITY {
+            evaluate_fast(pos)
+        } else {
+            let dirty = self.plies[self.ply].dirty;
+            if dirty[0] {
+                self.materialize_perspective_fast(pos, 0);
+            }
+            if dirty[1] {
+                self.materialize_perspective_fast(pos, 1);
+            }
+            let acc_idx = usize::from(self.plies[self.ply].acc_idx);
+            let bucket = output_bucket(pos.piece_count());
+            self.accs[acc_idx].evaluate_bucket(pos.turn(), bucket)
+        };
+        adjust_endgame_fast(pos, raw)
+    }
+
     /// Evaluate the current position in centipawns from `pos.turn()`, matching
     /// `Evaluator::with_backend(EvalKind::Nnue).evaluate(pos)` bit-for-bit.
     ///
@@ -1055,6 +1310,75 @@ impl AccumulatorStack {
                 .refresh_perspective(pos.board(), perspective, king_sq, w, dst);
 
             // Mark cur clean plus any contiguous preceding null-move chain sharing `acc_idx`.
+            let mut p = cur;
+            loop {
+                self.plies[p].dirty[persp_idx] = false;
+                if p == 0 || usize::from(self.plies[p - 1].acc_idx) != acc_idx {
+                    break;
+                }
+                p -= 1;
+            }
+            return;
+        }
+
+        for p in first_dirty..=cur {
+            let meta = self.plies[p];
+            if !meta.dirty[persp_idx] {
+                continue;
+            }
+            let delta = meta.delta[persp_idx];
+            if !matches!(delta, PerspectiveDelta::None) {
+                let src_idx = usize::from(self.plies[p - 1].acc_idx);
+                let dst_idx = usize::from(meta.acc_idx);
+                debug_assert!(src_idx < dst_idx);
+                let (left, right) = self.accs.split_at_mut(dst_idx);
+                let (src_slice, dst_slice) = if persp_idx == 0 {
+                    right[0].white_king = meta.king_sq[0];
+                    (&left[src_idx].white, &mut right[0].white)
+                } else {
+                    right[0].black_king = meta.king_sq[1];
+                    (&left[src_idx].black, &mut right[0].black)
+                };
+                apply_perspective_delta(dst_slice, src_slice, delta, &w.ft_weights);
+            }
+            self.plies[p].dirty[persp_idx] = false;
+        }
+    }
+
+    fn materialize_perspective_fast(&mut self, pos: &FastPos, persp_idx: usize) {
+        let cur = self.ply;
+        let mut first_dirty = cur;
+        let mut requires_refresh = self.plies[cur].needs_refresh[persp_idx];
+
+        while !requires_refresh && first_dirty > 0 && self.plies[first_dirty - 1].dirty[persp_idx] {
+            first_dirty -= 1;
+            if self.plies[first_dirty].needs_refresh[persp_idx] {
+                requires_refresh = true;
+            }
+        }
+
+        let w = &*WEIGHTS;
+
+        if requires_refresh {
+            let perspective = if persp_idx == 0 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            let acc_idx = usize::from(self.plies[cur].acc_idx);
+            let king_sq = self.plies[cur].king_sq[persp_idx];
+            debug_assert_eq!(pos.king_of(perspective), Some(king_sq));
+
+            let dst = if persp_idx == 0 {
+                self.accs[acc_idx].white_king = king_sq;
+                &mut self.accs[acc_idx].white
+            } else {
+                self.accs[acc_idx].black_king = king_sq;
+                &mut self.accs[acc_idx].black
+            };
+            self.finny
+                .refresh_perspective_fast(pos, perspective, king_sq, w, dst);
+
             let mut p = cur;
             loop {
                 self.plies[p].dirty[persp_idx] = false;

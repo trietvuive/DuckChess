@@ -6,10 +6,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use shakmaty::{Chess, Color, Move, Position};
+use shakmaty::{Chess, Color, Move};
 
+use crate::engine::board::{FastMove, FastMoveList, FastPos};
 use crate::engine::eval::{EvalKind, Evaluator};
-use crate::engine::position_hash;
 use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB, TranspositionTable};
 
 use super::negamax::{SearchContext, SearchWorker, Window};
@@ -189,7 +189,7 @@ struct HelperJob {
     evaluator: Evaluator,
     pos: Chess,
     history: Vec<u64>,
-    root_moves: Vec<Move>,
+    root_moves: Vec<FastMove>,
     root_hash: u64,
     max_depth: u32,
     external_stop: Arc<AtomicBool>,
@@ -434,6 +434,7 @@ fn helper_thread_loop(
 ) {
     let thread_id = helper_idx + 1;
     let mut worker = SearchWorker::new_persistent(initial_tt, initial_evaluator, false);
+    let mut helper_pos = FastPos::default();
     let mut last_search_gen = initial_search_gen;
     let mut last_clear_gen = initial_clear_gen;
 
@@ -475,10 +476,11 @@ fn helper_thread_loop(
             continue;
         }
 
+        helper_pos.reset_from_chess(&job.pos);
         worker.prepare_search(SearchContext {
             tt: Arc::clone(&job.tt),
             evaluator: job.evaluator,
-            root_pos: &job.pos,
+            root_pos: &helper_pos,
             history: &job.history,
             root_hash: job.root_hash,
             external_stop: Arc::clone(&job.external_stop),
@@ -494,7 +496,7 @@ fn helper_thread_loop(
 
         completion.result = run_helper_iterative(
             &mut worker,
-            &job.pos,
+            &mut helper_pos,
             &job.root_moves,
             job.max_depth,
             thread_id,
@@ -508,6 +510,7 @@ pub struct Searcher {
     tt: Arc<TranspositionTable>,
     evaluator: Evaluator,
     main_worker: Box<SearchWorker>,
+    main_pos: FastPos,
     pool: HelperPool,
     num_threads: usize,
     multi_pv: usize,
@@ -530,6 +533,7 @@ impl Searcher {
             tt,
             evaluator,
             main_worker,
+            main_pos: FastPos::default(),
             pool: HelperPool::new(),
             num_threads: 1,
             multi_pv: 1,
@@ -799,18 +803,26 @@ impl Searcher {
         ponder: Option<Arc<PonderControl>>,
         mut on_info: F,
     ) -> SearchResult {
-        let all_legals = pos.legal_moves();
-        let root_moves: Vec<Move> = if limits.searchmoves.is_empty() {
-            all_legals.into_iter().collect()
+        self.main_pos.reset_from_chess(pos);
+        let mut all_legals = FastMoveList::new();
+        self.main_pos.generate_legal_moves(&mut all_legals);
+        let root_moves: Vec<FastMove> = if limits.searchmoves.is_empty() {
+            all_legals.as_slice().to_vec()
         } else {
+            let allowed: Vec<FastMove> = limits
+                .searchmoves
+                .iter()
+                .map(FastMove::from_shakmaty)
+                .collect();
             all_legals
-                .into_iter()
-                .filter(|mv| limits.searchmoves.iter().any(|sm| sm == mv))
+                .iter()
+                .copied()
+                .filter(|mv| allowed.contains(mv))
                 .collect()
         };
 
         if root_moves.is_empty() {
-            let terminal_score = if pos.is_check() {
+            let terminal_score = if self.main_pos.is_check() {
                 -MATE_SCORE
             } else {
                 DRAW_SCORE
@@ -828,11 +840,11 @@ impl Searcher {
         self.tt.new_search();
 
         let start_time = Instant::now();
-        let time_budget = self.calculate_time_budget(limits, pos.turn());
+        let time_budget = self.calculate_time_budget(limits, self.main_pos.turn());
         let hard_limit = time_budget.map(|b| b.hard);
         let emergency = time_budget.is_some_and(|b| b.emergency);
         let max_depth = limits.depth.map_or(MAX_DEPTH, |d| d.clamp(1, MAX_DEPTH));
-        let root_hash = position_hash(pos);
+        let root_hash = self.main_pos.hash();
         let internal_stop = Arc::new(AtomicBool::new(false));
         let helper_stop = Arc::new(AtomicBool::new(false));
         let global_nodes = Arc::new(AtomicU64::new(0));
@@ -860,7 +872,7 @@ impl Searcher {
             self.main_worker.prepare_search(SearchContext {
                 tt: Arc::clone(&self.tt),
                 evaluator: self.evaluator,
-                root_pos: pos,
+                root_pos: &self.main_pos,
                 history,
                 root_hash,
                 external_stop: Arc::clone(&stop),
@@ -875,7 +887,7 @@ impl Searcher {
             });
             let res = run_main_iterative(
                 &mut self.main_worker,
-                pos,
+                &mut self.main_pos,
                 &root_moves,
                 max_depth,
                 limits,
@@ -916,7 +928,7 @@ impl Searcher {
             self.main_worker.prepare_search(SearchContext {
                 tt: Arc::clone(&self.tt),
                 evaluator: self.evaluator,
-                root_pos: pos,
+                root_pos: &self.main_pos,
                 history,
                 root_hash,
                 external_stop: Arc::clone(&stop),
@@ -931,7 +943,7 @@ impl Searcher {
             });
             let res = run_main_iterative(
                 &mut self.main_worker,
-                pos,
+                &mut self.main_pos,
                 &root_moves,
                 max_depth,
                 limits,
@@ -1000,14 +1012,15 @@ impl Searcher {
         if best_result.ponder_move.is_none()
             && let Some(ref bm) = best_result.best_move
         {
-            let mut next_pos = pos.clone();
-            next_pos.play_unchecked(bm);
-            let next_hash = position_hash(&next_pos);
+            let bm_fast = FastMove::from_shakmaty(bm);
+            self.main_pos.make_move(bm_fast);
+            let next_hash = self.main_pos.hash();
             if let Some(entry) = self.tt.probe(next_hash)
-                && let Some(pm) = entry.best_move.to_move(&next_pos)
+                && let Some(pm) = self.main_pos.decode_packed_move(entry.best_move)
             {
-                best_result.ponder_move = Some(pm);
+                best_result.ponder_move = Some(pm.to_shakmaty(&self.main_pos));
             }
+            self.main_pos.unmake_move(bm_fast);
         }
 
         best_result
@@ -1017,8 +1030,8 @@ impl Searcher {
 #[allow(clippy::too_many_arguments)]
 fn run_main_iterative<F: FnMut(&SearchInfo)>(
     worker: &mut SearchWorker,
-    pos: &Chess,
-    root_moves: &[Move],
+    pos: &mut FastPos,
+    root_moves: &[FastMove],
     max_depth: u32,
     limits: &SearchLimits,
     time_budget: Option<TimeBudget>,
@@ -1027,20 +1040,22 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
     on_info: &mut F,
 ) -> SearchResult {
     let num_pvs = multi_pv.clamp(1, root_moves.len());
+    let first_sm = root_moves[0].to_shakmaty(pos);
     let mut best_result = SearchResult {
-        best_move: Some(root_moves[0].clone()),
+        best_move: Some(first_sm.clone()),
         ponder_move: None,
         score: 0,
         depth: 0,
         nodes: 0,
-        pv: vec![root_moves[0].clone()],
+        pv: vec![first_sm],
     };
 
     let mut prev_scores: Vec<i32> = vec![0; num_pvs];
-    let mut prev_moves: Vec<Option<Move>> = vec![None; num_pvs];
-    let mut prev_iter_best_move: Option<Move> = None;
+    let mut prev_moves: Vec<Option<FastMove>> = vec![None; num_pvs];
+    let mut prev_iter_best_move: Option<FastMove> = None;
     let mut prev_iter_score: i32 = 0;
     let mut stable_iters: u32 = 0;
+    let mut best_fast_move = root_moves[0];
 
     for depth in 1..=max_depth {
         // Allow depth 1 to complete unless externally stopped or node-capped.
@@ -1050,12 +1065,12 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
         }
         worker.seldepth = 0;
 
-        let mut excluded: Vec<Move> = Vec::with_capacity(num_pvs);
-        let mut iter_lines: Vec<(Move, i32, Vec<Move>)> = Vec::with_capacity(num_pvs);
+        let mut excluded: Vec<FastMove> = Vec::with_capacity(num_pvs);
+        let mut iter_lines: Vec<(FastMove, i32, Vec<Move>)> = Vec::with_capacity(num_pvs);
 
         for pv_idx in 0..num_pvs {
             let prev_score = prev_scores[pv_idx];
-            let mut preferred = prev_moves[pv_idx].clone();
+            let mut preferred = prev_moves[pv_idx];
 
             let mut delta = 50;
             let (mut alpha, mut beta) = if depth >= 4 && prev_score.abs() < MATE_THRESHOLD {
@@ -1074,7 +1089,7 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
                     &excluded,
                     depth as i32,
                     Window { alpha, beta },
-                    preferred.as_ref(),
+                    preferred,
                 );
                 if worker.aborted {
                     break None;
@@ -1102,8 +1117,8 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
             };
 
             prev_scores[pv_idx] = out.score;
-            prev_moves[pv_idx] = Some(mv.clone());
-            excluded.push(mv.clone());
+            prev_moves[pv_idx] = Some(mv);
+            excluded.push(mv);
             iter_lines.push((mv, out.score, out.pv));
         }
 
@@ -1119,7 +1134,7 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
 
         for (idx, (mv, score, pv)) in iter_lines.iter().enumerate() {
             prev_scores[idx] = *score;
-            prev_moves[idx] = Some(mv.clone());
+            prev_moves[idx] = Some(*mv);
             let info = SearchInfo {
                 depth,
                 seldepth: worker.seldepth.max(depth),
@@ -1136,7 +1151,7 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
 
         let (top_move, top_score, top_pv) = iter_lines.remove(0);
 
-        let best_move_changed = depth >= 2 && prev_iter_best_move.as_ref() != Some(&top_move);
+        let best_move_changed = depth >= 2 && prev_iter_best_move != Some(top_move);
         let score_drop = depth >= 2
             && prev_iter_score.abs() < MATE_THRESHOLD
             && top_score.abs() < MATE_THRESHOLD
@@ -1147,11 +1162,12 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
         } else if depth >= 2 {
             stable_iters += 1;
         }
-        prev_iter_best_move = Some(top_move.clone());
+        prev_iter_best_move = Some(top_move);
         prev_iter_score = top_score;
+        best_fast_move = top_move;
 
         best_result = SearchResult {
-            best_move: Some(top_move),
+            best_move: Some(top_move.to_shakmaty(pos)),
             ponder_move: top_pv.get(1).cloned(),
             score: top_score,
             depth,
@@ -1220,7 +1236,6 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
         && root_moves.len() > 1
         && !worker.aborted
         && !time_budget.is_some_and(|b| b.emergency)
-        && let Some(ref bm) = best_result.best_move
     {
         worker.allow_time_abort = true;
         if !worker.poll_limits() {
@@ -1228,14 +1243,14 @@ fn run_main_iterative<F: FnMut(&SearchInfo)>(
                 pos,
                 root_moves,
                 best_result.depth as i32,
-                bm,
+                best_fast_move,
                 best_result.score,
                 best_result.pv.clone(),
                 randomness,
             );
             if !candidates.is_empty() {
                 let chosen = &candidates[rand::random_range(0..candidates.len())];
-                best_result.best_move = Some(chosen.mv.clone());
+                best_result.best_move = Some(chosen.mv.to_shakmaty(pos));
                 best_result.score = chosen.score;
                 best_result.ponder_move = chosen.pv.get(1).cloned();
                 best_result.pv = chosen.pv.clone();
@@ -1258,14 +1273,14 @@ impl Default for Searcher {
 /// and per-thread aspiration window offsets.
 fn run_helper_iterative(
     worker: &mut SearchWorker,
-    pos: &Chess,
-    root_moves: &[Move],
+    pos: &mut FastPos,
+    root_moves: &[FastMove],
     max_depth: u32,
     thread_id: usize,
 ) -> Option<ThreadVoteCandidate> {
     worker.allow_time_abort = true;
     let mut prev_score: i32 = 0;
-    let mut prev_move: Option<Move> = None;
+    let mut prev_move: Option<FastMove> = None;
     let mut best_completed: Option<ThreadVoteCandidate> = None;
 
     for depth in 1..=max_depth {
@@ -1288,7 +1303,7 @@ fn run_helper_iterative(
             (-INFINITY, INFINITY)
         };
 
-        let mut preferred = prev_move.clone();
+        let mut preferred = prev_move;
         let outcome = loop {
             let out = worker.search_root(
                 pos,
@@ -1296,7 +1311,7 @@ fn run_helper_iterative(
                 &[],
                 depth as i32,
                 Window { alpha, beta },
-                preferred.as_ref(),
+                preferred,
             );
             if worker.aborted {
                 break None;
@@ -1324,9 +1339,10 @@ fn run_helper_iterative(
         };
 
         prev_score = out.score;
-        prev_move = Some(mv.clone());
+        prev_move = Some(mv);
+        let sm = mv.to_shakmaty(pos);
         let pv = if out.pv.is_empty() {
-            vec![mv.clone()]
+            vec![sm.clone()]
         } else {
             out.pv
         };
@@ -1334,7 +1350,7 @@ fn run_helper_iterative(
             completed_depth: depth,
             seldepth: worker.seldepth.max(depth),
             score: out.score,
-            best_move: mv,
+            best_move: sm,
             pv,
         });
     }
@@ -1365,7 +1381,7 @@ fn compute_nps(nodes: u64, elapsed: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use shakmaty::{CastlingMode, fen::Fen};
+    use shakmaty::{CastlingMode, Position, fen::Fen};
 
     use super::*;
 
