@@ -1,6 +1,6 @@
 //! Negamax search with alpha-beta pruning, PVS, logarithmic LMR, RFP, razoring,
-//! IIR, LMP, futility pruning, SEE pruning, null-move pruning, staged TT move,
-//! singular extensions, multi-cut, negative extensions, incremental NNUE
+//! null-move pruning, ProbCut, IIR, LMP, futility pruning, SEE pruning, staged
+//! TT move, singular extensions, multi-cut, negative extensions, incremental NNUE
 //! evaluation, and quiescence search.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -931,8 +931,9 @@ impl SearchWorker {
         candidates
     }
 
-    /// Core alpha-beta negamax with TT, check extension, RFP, razoring, NMP, IIR,
-    /// staged TT move, LMP, futility pruning, SEE pruning, PVS, and logarithmic LMR.
+    /// Core alpha-beta negamax with TT, check extension, RFP, razoring, NMP,
+    /// ProbCut, IIR, staged TT move, LMP, futility pruning, SEE pruning, PVS,
+    /// and logarithmic LMR.
     #[allow(clippy::too_many_arguments)]
     fn negamax(
         &mut self,
@@ -1153,6 +1154,114 @@ impl SearchWorker {
                 } else {
                     null_score
                 };
+            }
+        }
+
+        // ProbCut: if a capture or queen promotion scores well above beta at reduced depth,
+        // prune early. Runs before Stage-2 MovePicker initializes, so `self.move_bufs[ply]`
+        // has zero aliasing with Stage 2 or child plies (`ply + 1`).
+        if !is_pv && !in_check && !in_excluded && depth >= 5 && beta.abs() < MATE_THRESHOLD - 256 {
+            let pc_margin = (100 - if improving { 20 } else { 0 }) * self.margin_scale;
+            let pc_beta = (beta + pc_margin).min(MATE_THRESHOLD - 256);
+            let pc_depth = depth - 4;
+            let tt_blocks_probcut = allow_tt_score
+                && tt_entry.is_some_and(|e| {
+                    i32::from(e.depth) >= depth - 3 && score_from_tt(e.score, ply) < pc_beta
+                });
+
+            if !tt_blocks_probcut {
+                let pc_side = pos.turn();
+                let see_threshold = ((pc_beta - raw_static_eval) / self.margin_scale).max(1);
+                let n_pc_moves = {
+                    let buf = &mut self.move_bufs[ply];
+                    pos.generate_legal_captures_and_qpromos(&mut buf.moves);
+                    let raw_len = buf.moves.len().min(MAX_MOVES);
+                    let mv_slice = buf.moves.as_mut_slice();
+                    let mut n = 0usize;
+                    for read in 0..raw_len {
+                        let mv = mv_slice[read];
+                        if !see_ge_fast(pos, mv, see_threshold) {
+                            continue;
+                        }
+                        mv_slice[n] = mv;
+                        buf.scores[n] = score_tactical_move_fast(
+                            pos,
+                            mv,
+                            pc_side,
+                            tt_move,
+                            &self.capture_history,
+                        );
+                        n += 1;
+                    }
+                    buf.moves.truncate(n);
+                    n
+                };
+
+                for i in 0..n_pc_moves {
+                    let mv = {
+                        let buf = &mut self.move_bufs[ply];
+                        pick_next_move_fast(&mut buf.moves, &mut buf.scores, i);
+                        buf.moves[i]
+                    };
+
+                    let gives_check = pos.gives_check(mv);
+                    let moved_role = pos.moved_role(mv);
+                    self.move_stack[ply] = Some(prev_move_of(pc_side, mv, moved_role));
+                    self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
+                    self.singular_exts[ply + 1] = self.singular_exts[ply];
+                    self.push_nnue_move(pos, mv);
+                    pos.make_move_with_check(mv, gives_check);
+                    let child_hash = pos.hash();
+                    self.tt.prefetch(child_hash);
+                    self.hash_stack.push(child_hash);
+
+                    // Stage A: verify with quiescence search before spending a reduced search.
+                    let mut score = -self.quiescence(
+                        pos,
+                        -pc_beta,
+                        -pc_beta + 1,
+                        ply + 1,
+                        false,
+                        child_hash,
+                        gives_check,
+                    );
+
+                    // Stage B: confirm with reduced-depth negamax if quiescence beat pc_beta.
+                    if !self.aborted && score >= pc_beta {
+                        score = -self.negamax(
+                            pos,
+                            pc_depth,
+                            -pc_beta,
+                            -pc_beta + 1,
+                            ply + 1,
+                            false,
+                            true,
+                            gives_check,
+                        );
+                    }
+
+                    pos.unmake_move(mv);
+                    self.pop_nnue();
+                    self.hash_stack.pop();
+
+                    if self.aborted {
+                        return 0;
+                    }
+
+                    if score >= pc_beta {
+                        if allow_tt_score {
+                            self.tt.store(
+                                hash,
+                                mv.to_packed(),
+                                (depth - 3).clamp(0, i32::from(i8::MAX)) as i8,
+                                score_to_tt(score, ply),
+                                eval_to_tt(unscaled_static_eval),
+                                TTFlag::LowerBound,
+                            );
+                        }
+                        return score;
+                    }
+                }
             }
         }
 
@@ -2275,5 +2384,198 @@ mod tests {
             check_gives_check_dfs(&pos, 2, &mut edge_tested);
         }
         assert!(edge_tested > 500);
+    }
+
+    #[test]
+    fn probcut_prunes_winning_capture_balances_stacks_respects_tt_and_refutes_poisoned_capture() {
+        use shakmaty::{CastlingMode, fen::Fen, uci::UciMove};
+
+        // 1. Equal-material middlegame where Black's queen on d5 is hanging to `d2d5`.
+        //    With `beta = 300`, static eval is well below `beta` (so neither RFP nor NMP
+        //    triggers), while `1. Rxd5` wins a full queen and easily clears `pc_beta = 500`.
+        let pos: Chess = "r4rk1/ppp2ppp/2n5/3q4/8/5N2/PPPRQPPP/4K2R w K - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let mut fast_pos = FastPos::from_chess(&pos);
+        let pos_hash = fast_pos.hash();
+        let rxd5 = "d2d5".parse::<UciMove>().unwrap().to_move(&pos).unwrap();
+        let rxd5_packed = PackedMove::from_move(&rxd5);
+
+        let tt = Arc::new(TranspositionTable::new(1));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut w = SearchWorker::new(
+            Arc::clone(&tt),
+            Evaluator::new(),
+            &pos,
+            &[],
+            pos_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        );
+        w.hash_stack.push(pos_hash);
+        w.plies_from_null[1] = 0;
+
+        let eval_before = w.evaluate_raw(&fast_pos);
+        let keys_before = fast_pos.corr_keys();
+        let stack_len_before = w.hash_stack.len();
+
+        let score = w.negamax(&mut fast_pos, 6, 299, 300, 1, false, true, false);
+        assert!(
+            score >= 500,
+            "expected ProbCut fail-high >= pc_beta (500), got {score}"
+        );
+        assert_eq!(w.hash_stack.len(), stack_len_before);
+        assert_eq!(fast_pos.hash(), pos_hash);
+        assert_eq!(fast_pos.corr_keys(), keys_before);
+        assert_eq!(
+            w.evaluate_raw(&fast_pos),
+            eval_before,
+            "NNUE accumulator must remain balanced after ProbCut cutoff"
+        );
+
+        let entry = tt.probe(pos_hash).expect("ProbCut must populate TT");
+        assert_eq!(entry.best_move, rxd5_packed);
+        assert_eq!(
+            entry.depth, 3,
+            "ProbCut cutoff at depth 6 must store depth - 3 = 3"
+        );
+        assert_eq!(entry.flag, TTFlag::LowerBound);
+
+        // 2. TT early-out: an existing depth >= depth - 3 entry with tt_score < pc_beta
+        //    must skip ProbCut and fall through to a full depth-6 search.
+        let tt_early = Arc::new(TranspositionTable::new(1));
+        tt_early.store(
+            pos_hash,
+            PackedMove::NONE,
+            3,
+            350,
+            Some(0),
+            TTFlag::UpperBound,
+        );
+        let mut w_early = SearchWorker::new(
+            Arc::clone(&tt_early),
+            Evaluator::new(),
+            &pos,
+            &[],
+            pos_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        );
+        w_early.hash_stack.push(pos_hash);
+        w_early.plies_from_null[1] = 0;
+        let full_score = w_early.negamax(&mut fast_pos, 6, 299, 300, 1, false, true, false);
+        assert!(full_score >= 300);
+        let full_entry = tt_early.probe(pos_hash).expect("full search TT entry");
+        assert!(
+            full_entry.depth >= 5,
+            "TT early-out must skip ProbCut (depth 3) and run full/IIR search, got depth {}",
+            full_entry.depth
+        );
+
+        // 3. Abort mid-ProbCut: stacks and FastPos must unwind cleanly.
+        let mut w_abort = SearchWorker::new(
+            Arc::new(TranspositionTable::new(1)),
+            Evaluator::new(),
+            &pos,
+            &[],
+            pos_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            Some(3),
+            Arc::new(AtomicU64::new(0)),
+        );
+        w_abort.hash_stack.push(pos_hash);
+        w_abort.plies_from_null[1] = 0;
+        let _ = w_abort.negamax(&mut fast_pos, 6, 299, 300, 1, false, true, false);
+        assert!(w_abort.aborted);
+        assert_eq!(w_abort.hash_stack.len(), stack_len_before);
+        assert_eq!(fast_pos.hash(), pos_hash);
+        assert_eq!(fast_pos.corr_keys(), keys_before);
+        assert_eq!(
+            w_abort.evaluate_raw(&fast_pos),
+            eval_before,
+            "NNUE accumulator must remain balanced after mid-ProbCut abort"
+        );
+
+        // 4. Poisoned capture (`1. Rxd5?? Re1#`): SEE and quiescence pass, but depth-4
+        //    reduced search must refute it and fall through cleanly to Stage-2 MovePicker.
+        let poisoned: Chess = "4r1k1/5ppp/8/3q4/8/8/3R1PPP/6K1 w - - 0 1"
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let mut fast_poisoned = FastPos::from_chess(&poisoned);
+        let poisoned_hash = fast_poisoned.hash();
+        let poisoned_rxd5 = "d2d5"
+            .parse::<UciMove>()
+            .unwrap()
+            .to_move(&poisoned)
+            .unwrap();
+        let mut w_poison = SearchWorker::new(
+            Arc::new(TranspositionTable::new(1)),
+            Evaluator::new(),
+            &poisoned,
+            &[],
+            poisoned_hash,
+            Box::default(),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            Arc::clone(&stop),
+            true,
+            Instant::now(),
+            None,
+            false,
+            None,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let root_moves: Vec<FastMove> = poisoned
+            .legal_moves()
+            .iter()
+            .map(FastMove::from_shakmaty)
+            .collect();
+        let outcome = w_poison.search_root(
+            &mut fast_poisoned,
+            &root_moves,
+            &[],
+            6,
+            Window {
+                alpha: -INFINITY,
+                beta: INFINITY,
+            },
+            None,
+        );
+        assert_ne!(
+            outcome.best_move,
+            Some(FastMove::from_shakmaty(&poisoned_rxd5)),
+            "ProbCut must not falsely prune into back-rank mate 1. Rxd5?? Re1#"
+        );
     }
 }
