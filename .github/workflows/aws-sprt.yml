@@ -1,0 +1,539 @@
+# Ephemeral 64-vCPU AWS SPRT runner using Launch Template `duckchess-sprt-worker`.
+# Tries Spot first with automatic On-Demand fallback, sets a hard OS self-destruct timer,
+# executes scripts/aws_sprt_worker.sh via SSM, publishes summary + S3 logs, and always
+# terminates the EC2 instance on completion or failure.
+
+name: AWS SPRT
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Baseline git ref (branch, tag, or commit SHA)
+        type: string
+        default: "master"
+      head_ref:
+        description: Candidate git ref (blank = current workflow ref/SHA)
+        type: string
+        default: ""
+      tc:
+        description: Time control (fastchess format, e.g. 10+0.1 or 40+0.4)
+        type: string
+        default: "10+0.1"
+      elo0:
+        description: SPRT H0 Elo bound
+        type: string
+        default: "0"
+      elo1:
+        description: SPRT H1 Elo bound
+        type: string
+        default: "10"
+      rounds:
+        description: Maximum rounds (2 games per round with -repeat)
+        type: string
+        default: "5000"
+      threads:
+        description: UCI Threads per engine
+        type: string
+        default: "1"
+      hash:
+        description: UCI Hash in MB per engine
+        type: string
+        default: "16"
+      concurrency:
+        description: Parallel games on the EC2 worker (leave ~4 vCPUs headroom on 64-vCPU c7a.16xlarge)
+        type: string
+        default: "60"
+      instance_type:
+        description: EC2 instance type override (Launch Template default is c7a.16xlarge)
+        type: string
+        default: "c7a.16xlarge"
+      use_spot:
+        description: Request Spot capacity first (automatically falls back to On-Demand on capacity errors)
+        type: boolean
+        default: true
+      max_minutes:
+        description: Hard OS-level self-destruct timeout in minutes (5-350)
+        type: string
+        default: "90"
+      move_overhead:
+        description: UCI Move Overhead in ms per engine
+        type: string
+        default: "10"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  aws-sprt:
+    name: AWS SPRT (${{ inputs.instance_type || 'c7a.16xlarge' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Validate AWS variables and inputs
+        id: config
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ARTIFACTS_BUCKET: ${{ vars.AWS_ARTIFACTS_BUCKET }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          INPUT_HEAD_REF: ${{ inputs.head_ref }}
+          INPUT_TC: ${{ inputs.tc }}
+          INPUT_ELO0: ${{ inputs.elo0 }}
+          INPUT_ELO1: ${{ inputs.elo1 }}
+          INPUT_ROUNDS: ${{ inputs.rounds }}
+          INPUT_THREADS: ${{ inputs.threads }}
+          INPUT_HASH: ${{ inputs.hash }}
+          INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+          INPUT_INSTANCE_TYPE: ${{ inputs.instance_type }}
+          INPUT_USE_SPOT: ${{ inputs.use_spot }}
+          INPUT_MAX_MINUTES: ${{ inputs.max_minutes }}
+          INPUT_MOVE_OVERHEAD: ${{ inputs.move_overhead }}
+          DEFAULT_HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AWS_ROLE_ARN}" || -z "${AWS_ARTIFACTS_BUCKET}" ]]; then
+            echo "Error: Repository variables AWS_ROLE_ARN and AWS_ARTIFACTS_BUCKET must be configured (see infra/README.md)." >&2
+            exit 1
+          fi
+
+          REGION="${AWS_REGION:-us-east-1}"
+          BASE_REF="${INPUT_BASE_REF:-master}"
+          HEAD_REF="${INPUT_HEAD_REF:-${DEFAULT_HEAD_SHA}}"
+          MAX_MINUTES="${INPUT_MAX_MINUTES:-90}"
+
+          if [[ ! "$MAX_MINUTES" =~ ^[1-9][0-9]*$ ]] || (( MAX_MINUTES < 5 || MAX_MINUTES > 350 )); then
+            echo "Error: max_minutes must be an integer between 5 and 350 (got '${MAX_MINUTES}')." >&2
+            exit 1
+          fi
+          for pair in \
+            "rounds:${INPUT_ROUNDS}" \
+            "threads:${INPUT_THREADS}" \
+            "hash:${INPUT_HASH}" \
+            "concurrency:${INPUT_CONCURRENCY}"; do
+            name="${pair%%:*}"
+            val="${pair#*:}"
+            if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Error: ${name} must be a positive integer (got '${val}')." >&2
+              exit 1
+            fi
+          done
+          if [[ ! "${INPUT_MOVE_OVERHEAD}" =~ ^[0-9]+$ ]]; then
+            echo "Error: move_overhead must be a non-negative integer (got '${INPUT_MOVE_OVERHEAD}')." >&2
+            exit 1
+          fi
+          if [[ ! "${INPUT_ELO0}" =~ ^-?[0-9]+(\.[0-9]+)?$ || ! "${INPUT_ELO1}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Error: elo0 and elo1 must be numeric (got '${INPUT_ELO0}', '${INPUT_ELO1}')." >&2
+            exit 1
+          fi
+
+          {
+            echo "aws_region=${REGION}"
+            echo "bucket=${AWS_ARTIFACTS_BUCKET}"
+            echo "base_ref=${BASE_REF}"
+            echo "head_ref=${HEAD_REF}"
+            echo "max_minutes=${MAX_MINUTES}"
+            echo "run_id=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository and verify refs
+        id: refs
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve base and head commits
+        id: shas
+        env:
+          BASE_REF: ${{ steps.config.outputs.base_ref }}
+          HEAD_REF: ${{ steps.config.outputs.head_ref }}
+        run: |
+          set -euo pipefail
+          resolve_ref() {
+            local ref="$1"
+            git fetch --tags origin "$ref" >/dev/null 2>&1 || true
+            if git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
+              git rev-parse "${ref}^{commit}"
+            elif git rev-parse --verify "origin/${ref}^{commit}" >/dev/null 2>&1; then
+              git rev-parse "origin/${ref}^{commit}"
+            else
+              echo "Error: could not resolve git ref '${ref}'" >&2
+              exit 1
+            fi
+          }
+          BASE_SHA="$(resolve_ref "${BASE_REF}")"
+          HEAD_SHA="$(resolve_ref "${HEAD_REF}")"
+          if [[ "${BASE_SHA}" == "${HEAD_SHA}" ]]; then
+            echo "Error: base_ref (${BASE_SHA}) and head_ref (${HEAD_SHA}) resolve to the same commit." >&2
+            exit 1
+          fi
+          echo "Resolved BASE_SHA=${BASE_SHA}"
+          echo "Resolved HEAD_SHA=${HEAD_SHA}"
+          {
+            echo "base_sha=${BASE_SHA}"
+            echo "head_sha=${HEAD_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ steps.config.outputs.aws_region }}
+
+      - name: Upload worker script to S3
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          BUCKET: ${{ steps.config.outputs.bucket }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          aws s3 cp --region "${AWS_REGION}" \
+            scripts/aws_sprt_worker.sh \
+            "s3://${BUCKET}/sprt-logs/${RUN_ID}/aws_sprt_worker.sh"
+
+      - name: Launch ephemeral SPRT EC2 worker
+        id: launch
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          USE_SPOT: ${{ inputs.use_spot }}
+          MAX_MINUTES: ${{ steps.config.outputs.max_minutes }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
+        run: |
+          set -euo pipefail
+
+          USER_DATA_FILE="$(mktemp)"
+          trap 'rm -f "$USER_DATA_FILE"' EXIT
+          cat > "$USER_DATA_FILE" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # Hard OS-level self-destruct timer so this instance can never leak even if CI is cancelled.
+          if ! systemd-run --unit=duckchess-self-destruct --on-active=${MAX_MINUTES}m /sbin/poweroff; then
+            nohup bash -c "sleep $((MAX_MINUTES * 60)) && /sbin/poweroff" >/dev/null 2>&1 &
+          fi
+          EOF
+
+          COMMON_ARGS=(
+            --region "${AWS_REGION}"
+            --launch-template 'LaunchTemplateName=duckchess-sprt-worker,Version=$Latest'
+            --instance-type "${INSTANCE_TYPE}"
+            --count 1
+            --user-data "file://${USER_DATA_FILE}"
+            --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=DuckChess},{Key=Role,Value=sprt-worker},{Key=Name,Value=duckchess-sprt-${RUN_ID}},{Key=GitHubRunId,Value=${RUN_ID}}]"
+            --query 'Instances[0].InstanceId'
+            --output text
+          )
+
+          MARKET_USED="on-demand"
+          INSTANCE_ID=""
+
+          if [[ "${USE_SPOT}" == "true" ]]; then
+            echo "Requesting Spot instance (${INSTANCE_TYPE}) from Launch Template duckchess-sprt-worker..."
+            SPOT_ERR="$(mktemp)"
+            set +e
+            INSTANCE_ID="$(aws ec2 run-instances \
+              "${COMMON_ARGS[@]}" \
+              --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' \
+              2>"${SPOT_ERR}")"
+            SPOT_RC=$?
+            set -e
+            if [[ "$SPOT_RC" -eq 0 && -n "${INSTANCE_ID}" && "${INSTANCE_ID}" != "None" ]]; then
+              MARKET_USED="spot"
+            else
+              ERR_MSG="$(cat "${SPOT_ERR}")"
+              rm -f "${SPOT_ERR}"
+              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
+                echo "::warning::Spot launch failed (${ERR_MSG}); falling back to On-Demand..."
+                INSTANCE_ID=""
+              else
+                echo "Error launching Spot instance: ${ERR_MSG}" >&2
+                exit 1
+              fi
+            fi
+            rm -f "${SPOT_ERR}" || true
+          fi
+
+          if [[ -z "${INSTANCE_ID}" ]]; then
+            echo "Requesting On-Demand instance (${INSTANCE_TYPE}) from Launch Template duckchess-sprt-worker..."
+            INSTANCE_ID="$(aws ec2 run-instances "${COMMON_ARGS[@]}")"
+            MARKET_USED="on-demand"
+          fi
+
+          if [[ -z "${INSTANCE_ID}" || "${INSTANCE_ID}" == "None" ]]; then
+            echo "Error: failed to obtain EC2 InstanceId." >&2
+            exit 1
+          fi
+
+          echo "Launched EC2 instance: ${INSTANCE_ID} (${INSTANCE_TYPE}, ${MARKET_USED}, self-destruct=${MAX_MINUTES}m)"
+          {
+            echo "instance_id=${INSTANCE_ID}"
+            echo "market=${MARKET_USED}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Wait for EC2 and SSM agent online
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+        run: |
+          set -euo pipefail
+          echo "Waiting for instance ${INSTANCE_ID} to reach running state..."
+          aws ec2 wait instance-running --region "${AWS_REGION}" --instance-ids "${INSTANCE_ID}"
+
+          echo "Waiting for SSM agent to come Online on ${INSTANCE_ID}..."
+          for i in $(seq 1 60); do
+            STATE="$(aws ec2 describe-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${INSTANCE_ID}" \
+              --query 'Reservations[0].Instances[0].State.Name' \
+              --output text 2>/dev/null || true)"
+            if [[ "${STATE}" == "terminated" || "${STATE}" == "shutting-down" || "${STATE}" == "stopped" ]]; then
+              echo "Error: instance ${INSTANCE_ID} transitioned to '${STATE}' before SSM became ready." >&2
+              exit 1
+            fi
+
+            PING="$(aws ssm describe-instance-information \
+              --region "${AWS_REGION}" \
+              --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+              --query 'InstanceInformationList[0].PingStatus' \
+              --output text 2>/dev/null || true)"
+            if [[ "${PING}" == "Online" ]]; then
+              echo "SSM agent is Online (attempt ${i})."
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Error: timed out waiting for SSM agent on ${INSTANCE_ID}." >&2
+          exit 1
+
+      - name: Run SPRT on EC2 worker via SSM
+        id: sprt
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+          BUCKET: ${{ steps.config.outputs.bucket }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
+          BASE_REF: ${{ steps.config.outputs.base_ref }}
+          HEAD_REF: ${{ steps.config.outputs.head_ref }}
+          BASE_SHA: ${{ steps.shas.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.shas.outputs.head_sha }}
+          TC: ${{ inputs.tc }}
+          ELO0: ${{ inputs.elo0 }}
+          ELO1: ${{ inputs.elo1 }}
+          ROUNDS: ${{ inputs.rounds }}
+          THREADS: ${{ inputs.threads }}
+          HASH: ${{ inputs.hash }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+          MOVE_OVERHEAD: ${{ inputs.move_overhead }}
+          MAX_MINUTES: ${{ steps.config.outputs.max_minutes }}
+        run: |
+          set -euo pipefail
+
+          PARAMS_FILE="$(mktemp)"
+          trap 'rm -f "$PARAMS_FILE"' EXIT
+
+          python3 - <<'PY' > "$PARAMS_FILE"
+          import json
+          import os
+          import shlex
+
+          max_seconds = max(300, int(os.environ["MAX_MINUTES"]) * 60)
+          env_vars = [
+              ("AWS_REGION", os.environ["AWS_REGION"]),
+              ("S3_BUCKET", os.environ["BUCKET"]),
+              ("RUN_ID", os.environ["RUN_ID"]),
+              ("BASE_REF", os.environ["BASE_SHA"]),
+              ("HEAD_REF", os.environ["HEAD_SHA"]),
+              ("BASE_LABEL", os.environ["BASE_REF"]),
+              ("HEAD_LABEL", os.environ["HEAD_REF"]),
+              ("TC", os.environ["TC"]),
+              ("ELO0", os.environ["ELO0"]),
+              ("ELO1", os.environ["ELO1"]),
+              ("ROUNDS", os.environ["ROUNDS"]),
+              ("THREADS", os.environ["THREADS"]),
+              ("HASH", os.environ["HASH"]),
+              ("CONCURRENCY", os.environ["CONCURRENCY"]),
+              ("MOVE_OVERHEAD", os.environ["MOVE_OVERHEAD"]),
+          ]
+          exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars)
+          s3_script = shlex.quote(
+              f"s3://{os.environ['BUCKET']}/sprt-logs/{os.environ['RUN_ID']}/aws_sprt_worker.sh"
+          )
+          aws_region = shlex.quote(os.environ["AWS_REGION"])
+
+          bootstrap = f"""/usr/bin/env bash -euo pipefail <<'__DUCKCHESS_SPRT__'
+          export DEBIAN_FRONTEND=noninteractive
+          if ! command -v aws >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends curl unzip ca-certificates
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q -o /tmp/awscliv2.zip -d /tmp
+            /tmp/aws/install --update
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws s3 cp --region {aws_region} {s3_script} /tmp/aws_sprt_worker.sh
+          chmod +x /tmp/aws_sprt_worker.sh
+          {exports}
+          exec /tmp/aws_sprt_worker.sh
+          __DUCKCHESS_SPRT__"""
+
+          print(json.dumps({
+              "commands": [bootstrap],
+              "executionTimeout": [str(max_seconds)],
+          }))
+          PY
+
+          COMMAND_ID="$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "DuckChess AWS SPRT (${RUN_ID})" \
+            --timeout-seconds 600 \
+            --parameters "file://${PARAMS_FILE}" \
+            --query 'Command.CommandId' \
+            --output text)"
+
+          echo "SSM CommandId: ${COMMAND_ID}"
+          echo "Polling for completion (self-destruct timer: ${MAX_MINUTES}m)..."
+
+          refresh_aws_creds() {
+            if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+              return 0
+            fi
+            local jwt creds_json
+            jwt="$(curl -fsSL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            creds_json="$(aws sts assume-role-with-web-identity \
+              --region "${AWS_REGION}" \
+              --role-arn "${AWS_ROLE_ARN}" \
+              --role-session-name "duckchess-sprt-${RUN_ID}" \
+              --web-identity-token "${jwt}" \
+              --duration-seconds 3600 \
+              --output json)"
+            export AWS_ACCESS_KEY_ID="$(CREDS="${creds_json}" python3 -c 'import json,os; print(json.loads(os.environ["CREDS"])["Credentials"]["AccessKeyId"])')"
+            export AWS_SECRET_ACCESS_KEY="$(CREDS="${creds_json}" python3 -c 'import json,os; print(json.loads(os.environ["CREDS"])["Credentials"]["SecretAccessKey"])')"
+            export AWS_SESSION_TOKEN="$(CREDS="${creds_json}" python3 -c 'import json,os; print(json.loads(os.environ["CREDS"])["Credentials"]["SessionToken"])')"
+            echo "::add-mask::${AWS_ACCESS_KEY_ID}"
+            echo "::add-mask::${AWS_SECRET_ACCESS_KEY}"
+            echo "::add-mask::${AWS_SESSION_TOKEN}"
+          }
+
+          STATUS="Pending"
+          OUT_JSON=""
+          DEADLINE=$(( $(date +%s) + MAX_MINUTES * 60 + 180 ))
+          LAST_REFRESH=$(date +%s)
+          POLL_COUNT=0
+
+          while (( $(date +%s) < DEADLINE )); do
+            sleep 15
+            POLL_COUNT=$((POLL_COUNT + 1))
+
+            if (( $(date +%s) - LAST_REFRESH >= 2400 )); then
+              echo "  [$(date -u +%H:%M:%SZ)] Refreshing AWS OIDC session credentials..."
+              refresh_aws_creds
+              LAST_REFRESH=$(date +%s)
+            fi
+
+            OUT_JSON="$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --output json 2>/dev/null || true)"
+
+            if [[ -n "${OUT_JSON}" ]]; then
+              STATUS="$(OUT_JSON="${OUT_JSON}" python3 -c 'import json,os; print(json.loads(os.environ["OUT_JSON"]).get("Status",""))')"
+            else
+              STATUS="Pending"
+            fi
+
+            if (( POLL_COUNT % 4 == 0 )); then
+              echo "  [$(date -u +%H:%M:%SZ)] SSM status: ${STATUS}"
+            fi
+
+            case "${STATUS}" in
+              Pending|InProgress|Delayed|"")
+                STATE="$(aws ec2 describe-instances \
+                  --region "${AWS_REGION}" \
+                  --instance-ids "${INSTANCE_ID}" \
+                  --query 'Reservations[0].Instances[0].State.Name' \
+                  --output text 2>/dev/null || true)"
+                if [[ "${STATE}" == "terminated" || "${STATE}" == "shutting-down" ]]; then
+                  echo "Error: EC2 instance ${INSTANCE_ID} terminated unexpectedly (Spot interruption or self-destruct timeout)." >&2
+                  STATUS="InstanceTerminated"
+                  break
+                fi
+                ;;
+              *)
+                break
+                ;;
+            esac
+          done
+
+          echo "SSM final status: ${STATUS}"
+          OUT_JSON="${OUT_JSON:-}" python3 - <<'PY'
+          import json, os, sys
+          data = json.loads(os.environ.get("OUT_JSON") or "{}")
+          stdout = data.get("StandardOutputContent", "")
+          stderr = data.get("StandardErrorContent", "")
+          if stdout:
+              print("--- SSM stdout (truncated to 24KB by SSM; full log in S3) ---")
+              print(stdout)
+          if stderr:
+              print("--- SSM stderr ---", file=sys.stderr)
+              print(stderr, file=sys.stderr)
+          PY
+
+          echo "ssm_status=${STATUS}" >> "$GITHUB_OUTPUT"
+
+          # Fetch summary from S3 even if SPRT failed so the step summary always has full stats.
+          if aws s3 cp --region "${AWS_REGION}" "s3://${BUCKET}/sprt-logs/${RUN_ID}/summary.md" /tmp/sprt_summary.md 2>/dev/null; then
+            cat /tmp/sprt_summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## AWS SPRT Failed (No Summary Uploaded)"
+              echo ""
+              echo "- **SSM Status**: \`${STATUS}\`"
+              echo "- **Instance**: \`${INSTANCE_ID}\`"
+              echo "- **S3 Prefix**: \`s3://${BUCKET}/sprt-logs/${RUN_ID}/\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "${STATUS}" != "Success" ]]; then
+            echo "Error: SPRT job did not pass (SSM status: ${STATUS})." >&2
+            exit 1
+          fi
+
+      - name: Refresh AWS credentials for cleanup
+        if: always() && steps.launch.outputs.instance_id != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ steps.config.outputs.aws_region }}
+
+      - name: Terminate ephemeral SPRT EC2 worker
+        if: always() && steps.launch.outputs.instance_id != ''
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          MARKET: ${{ steps.launch.outputs.market }}
+        run: |
+          set -euo pipefail
+          echo "Terminating ephemeral EC2 instance ${INSTANCE_ID}..."
+          aws ec2 terminate-instances --region "${AWS_REGION}" --instance-ids "${INSTANCE_ID}" >/dev/null
+          aws ec2 wait instance-terminated --region "${AWS_REGION}" --instance-ids "${INSTANCE_ID}"
+          FINAL_STATE="$(aws ec2 describe-instances \
+            --region "${AWS_REGION}" \
+            --instance-ids "${INSTANCE_ID}" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)"
+          echo "Verified instance ${INSTANCE_ID} state: ${FINAL_STATE}"
+          {
+            echo ""
+            echo "---"
+            echo "Ephemeral worker \`${INSTANCE_ID}\` (\`${INSTANCE_TYPE}\`, \`${MARKET}\`) verified **${FINAL_STATE}**."
+          } >> "$GITHUB_STEP_SUMMARY"

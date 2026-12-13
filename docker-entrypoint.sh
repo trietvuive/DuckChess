@@ -6,4 +6,7 @@ python3 /app/configure_bot.py \
     --output /app/config.yml \
     --token-env LICHESS_BOT_TOKEN
 
+# Remove token from the child process environment once materialized in /app/config.yml (0600).
+unset LICHESS_BOT_TOKEN
+
 exec python3 lichess-bot.py "$@"

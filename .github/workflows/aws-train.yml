@@ -1,0 +1,489 @@
+# Ephemeral GPU NNUE training runner using Launch Template `duckchess-train-worker`.
+# Tries Spot first with automatic On-Demand fallback, sets a hard OS self-destruct timer,
+# executes scripts/aws_train_worker.sh via SSM, uploads net.bin + checkpoints + logs to S3
+# and as a GitHub Actions artifact, and always terminates the GPU EC2 instance.
+
+name: AWS GPU NNUE Training
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref (branch, tag, or commit SHA) to train
+        type: string
+        default: "master"
+      superbatches:
+        description: Number of NNUE training superbatches
+        type: string
+        default: "400"
+      dataset_url:
+        description: Dataset URL (downloaded & cached to S3 if s3_dataset_key is absent)
+        type: string
+        default: "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-01-jan-2tb7p.min-v2.v6.binpack.zst"
+      s3_dataset_key:
+        description: S3 key under the artifacts bucket for the cached uncompressed .binpack dataset
+        type: string
+        default: "datasets/test80-2024-01.binpack"
+      instance_type:
+        description: GPU EC2 instance type (Launch Template default is g5.xlarge, NVIDIA A10G 24 GB)
+        type: string
+        default: "g5.xlarge"
+      use_spot:
+        description: Request Spot capacity first (automatically falls back to On-Demand on capacity errors)
+        type: boolean
+        default: true
+      max_hours:
+        description: Hard OS-level self-destruct timeout in hours (1-6)
+        type: string
+        default: "6"
+      extra_args:
+        description: Optional extra flags passed to train_nnue (e.g. --lr 0.001 --wdl-start 0.25 --wdl-end 0.50)
+        type: string
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  aws-train:
+    name: AWS GPU Train (${{ inputs.instance_type || 'g5.xlarge' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Validate AWS variables and inputs
+        id: config
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ARTIFACTS_BUCKET: ${{ vars.AWS_ARTIFACTS_BUCKET }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_SUPERBATCHES: ${{ inputs.superbatches }}
+          INPUT_MAX_HOURS: ${{ inputs.max_hours }}
+          INPUT_S3_DATASET_KEY: ${{ inputs.s3_dataset_key }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AWS_ROLE_ARN}" || -z "${AWS_ARTIFACTS_BUCKET}" ]]; then
+            echo "Error: Repository variables AWS_ROLE_ARN and AWS_ARTIFACTS_BUCKET must be configured (see infra/README.md)." >&2
+            exit 1
+          fi
+
+          REGION="${AWS_REGION:-us-east-1}"
+          TRAIN_REF="${INPUT_REF:-master}"
+          SUPERBATCHES="${INPUT_SUPERBATCHES:-400}"
+          MAX_HOURS="${INPUT_MAX_HOURS:-6}"
+          S3_DATASET_KEY="${INPUT_S3_DATASET_KEY#/}"
+
+          if [[ ! "$SUPERBATCHES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: superbatches must be a positive integer (got '${SUPERBATCHES}')." >&2
+            exit 1
+          fi
+          if [[ ! "$MAX_HOURS" =~ ^[1-9][0-9]*$ ]] || (( MAX_HOURS < 1 || MAX_HOURS > 6 )); then
+            echo "Error: max_hours must be an integer between 1 and 6 (got '${MAX_HOURS}')." >&2
+            exit 1
+          fi
+          if [[ -z "$S3_DATASET_KEY" ]]; then
+            echo "Error: s3_dataset_key must not be empty." >&2
+            exit 1
+          fi
+
+          {
+            echo "aws_region=${REGION}"
+            echo "bucket=${AWS_ARTIFACTS_BUCKET}"
+            echo "train_ref=${TRAIN_REF}"
+            echo "superbatches=${SUPERBATCHES}"
+            echo "max_hours=${MAX_HOURS}"
+            echo "s3_dataset_key=${S3_DATASET_KEY}"
+            echo "run_id=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target commit
+        id: sha
+        env:
+          TRAIN_REF: ${{ steps.config.outputs.train_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin "${TRAIN_REF}" >/dev/null 2>&1 || true
+          if git rev-parse --verify "${TRAIN_REF}^{commit}" >/dev/null 2>&1; then
+            TRAIN_SHA="$(git rev-parse "${TRAIN_REF}^{commit}")"
+          elif git rev-parse --verify "origin/${TRAIN_REF}^{commit}" >/dev/null 2>&1; then
+            TRAIN_SHA="$(git rev-parse "origin/${TRAIN_REF}^{commit}")"
+          else
+            echo "Error: could not resolve git ref '${TRAIN_REF}'." >&2
+            exit 1
+          fi
+          echo "Resolved TRAIN_SHA=${TRAIN_SHA}"
+          echo "train_sha=${TRAIN_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ steps.config.outputs.aws_region }}
+
+      - name: Upload worker script to S3
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          BUCKET: ${{ steps.config.outputs.bucket }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          aws s3 cp --region "${AWS_REGION}" \
+            scripts/aws_train_worker.sh \
+            "s3://${BUCKET}/models/${RUN_ID}/aws_train_worker.sh"
+
+      - name: Launch ephemeral GPU EC2 worker
+        id: launch
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          USE_SPOT: ${{ inputs.use_spot }}
+          MAX_HOURS: ${{ steps.config.outputs.max_hours }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
+        run: |
+          set -euo pipefail
+
+          USER_DATA_FILE="$(mktemp)"
+          trap 'rm -f "$USER_DATA_FILE"' EXIT
+          cat > "$USER_DATA_FILE" <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # Hard OS-level self-destruct timer so this GPU instance can never leak even if CI is cancelled.
+          if ! systemd-run --unit=duckchess-self-destruct --on-active=${MAX_HOURS}h /sbin/poweroff; then
+            nohup bash -c "sleep $((MAX_HOURS * 3600)) && /sbin/poweroff" >/dev/null 2>&1 &
+          fi
+          EOF
+
+          COMMON_ARGS=(
+            --region "${AWS_REGION}"
+            --launch-template 'LaunchTemplateName=duckchess-train-worker,Version=$Latest'
+            --instance-type "${INSTANCE_TYPE}"
+            --count 1
+            --user-data "file://${USER_DATA_FILE}"
+            --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=DuckChess},{Key=Role,Value=train-worker},{Key=Name,Value=duckchess-train-${RUN_ID}},{Key=GitHubRunId,Value=${RUN_ID}}]"
+            --query 'Instances[0].InstanceId'
+            --output text
+          )
+
+          MARKET_USED="on-demand"
+          INSTANCE_ID=""
+
+          if [[ "${USE_SPOT}" == "true" ]]; then
+            echo "Requesting Spot GPU instance (${INSTANCE_TYPE}) from Launch Template duckchess-train-worker..."
+            SPOT_ERR="$(mktemp)"
+            set +e
+            INSTANCE_ID="$(aws ec2 run-instances \
+              "${COMMON_ARGS[@]}" \
+              --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' \
+              2>"${SPOT_ERR}")"
+            SPOT_RC=$?
+            set -e
+            if [[ "$SPOT_RC" -eq 0 && -n "${INSTANCE_ID}" && "${INSTANCE_ID}" != "None" ]]; then
+              MARKET_USED="spot"
+            else
+              ERR_MSG="$(cat "${SPOT_ERR}")"
+              rm -f "${SPOT_ERR}"
+              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
+                echo "::warning::Spot GPU launch failed (${ERR_MSG}); falling back to On-Demand..."
+                INSTANCE_ID=""
+              else
+                echo "Error launching Spot GPU instance: ${ERR_MSG}" >&2
+                exit 1
+              fi
+            fi
+            rm -f "${SPOT_ERR}" || true
+          fi
+
+          if [[ -z "${INSTANCE_ID}" ]]; then
+            echo "Requesting On-Demand GPU instance (${INSTANCE_TYPE}) from Launch Template duckchess-train-worker..."
+            INSTANCE_ID="$(aws ec2 run-instances "${COMMON_ARGS[@]}")"
+            MARKET_USED="on-demand"
+          fi
+
+          if [[ -z "${INSTANCE_ID}" || "${INSTANCE_ID}" == "None" ]]; then
+            echo "Error: failed to obtain GPU EC2 InstanceId." >&2
+            exit 1
+          fi
+
+          echo "Launched GPU EC2 instance: ${INSTANCE_ID} (${INSTANCE_TYPE}, ${MARKET_USED}, self-destruct=${MAX_HOURS}h)"
+          {
+            echo "instance_id=${INSTANCE_ID}"
+            echo "market=${MARKET_USED}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Wait for GPU EC2 and SSM agent online
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+        run: |
+          set -euo pipefail
+          echo "Waiting for GPU instance ${INSTANCE_ID} to reach running state..."
+          aws ec2 wait instance-running --region "${AWS_REGION}" --instance-ids "${INSTANCE_ID}"
+
+          echo "Waiting for SSM agent to come Online on ${INSTANCE_ID}..."
+          for i in $(seq 1 72); do
+            STATE="$(aws ec2 describe-instances \
+              --region "${AWS_REGION}" \
+              --instance-ids "${INSTANCE_ID}" \
+              --query 'Reservations[0].Instances[0].State.Name' \
+              --output text 2>/dev/null || true)"
+            if [[ "${STATE}" == "terminated" || "${STATE}" == "shutting-down" || "${STATE}" == "stopped" ]]; then
+              echo "Error: GPU instance ${INSTANCE_ID} transitioned to '${STATE}' before SSM became ready." >&2
+              exit 1
+            fi
+
+            PING="$(aws ssm describe-instance-information \
+              --region "${AWS_REGION}" \
+              --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+              --query 'InstanceInformationList[0].PingStatus' \
+              --output text 2>/dev/null || true)"
+            if [[ "${PING}" == "Online" ]]; then
+              echo "SSM agent is Online (attempt ${i})."
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Error: timed out waiting for SSM agent on ${INSTANCE_ID}." >&2
+          exit 1
+
+      - name: Run NNUE GPU training via SSM
+        id: train
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+          BUCKET: ${{ steps.config.outputs.bucket }}
+          RUN_ID: ${{ steps.config.outputs.run_id }}
+          TRAIN_REF: ${{ steps.config.outputs.train_ref }}
+          TRAIN_SHA: ${{ steps.sha.outputs.train_sha }}
+          SUPERBATCHES: ${{ steps.config.outputs.superbatches }}
+          DATASET_URL: ${{ inputs.dataset_url }}
+          S3_DATASET_KEY: ${{ steps.config.outputs.s3_dataset_key }}
+          MAX_HOURS: ${{ steps.config.outputs.max_hours }}
+          EXTRA_ARGS: ${{ inputs.extra_args }}
+        run: |
+          set -euo pipefail
+
+          PARAMS_FILE="$(mktemp)"
+          trap 'rm -f "$PARAMS_FILE"' EXIT
+
+          python3 - <<'PY' > "$PARAMS_FILE"
+          import json
+          import os
+          import shlex
+
+          max_seconds = max(600, int(os.environ["MAX_HOURS"]) * 3600)
+          env_vars = [
+              ("AWS_REGION", os.environ["AWS_REGION"]),
+              ("S3_BUCKET", os.environ["BUCKET"]),
+              ("RUN_ID", os.environ["RUN_ID"]),
+              ("TRAIN_REF", os.environ["TRAIN_SHA"]),
+              ("TRAIN_LABEL", os.environ["TRAIN_REF"]),
+              ("SUPERBATCHES", os.environ["SUPERBATCHES"]),
+              ("DATASET_URL", os.environ["DATASET_URL"]),
+              ("S3_DATASET_KEY", os.environ["S3_DATASET_KEY"]),
+              ("EXTRA_ARGS", os.environ["EXTRA_ARGS"]),
+          ]
+          exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars)
+          s3_script = shlex.quote(
+              f"s3://{os.environ['BUCKET']}/models/{os.environ['RUN_ID']}/aws_train_worker.sh"
+          )
+          aws_region = shlex.quote(os.environ["AWS_REGION"])
+
+          bootstrap = f"""/usr/bin/env bash -euo pipefail <<'__DUCKCHESS_TRAIN__'
+          export DEBIAN_FRONTEND=noninteractive
+          if ! command -v aws >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends curl unzip ca-certificates
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q -o /tmp/awscliv2.zip -d /tmp
+            /tmp/aws/install --update
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws s3 cp --region {aws_region} {s3_script} /tmp/aws_train_worker.sh
+          chmod +x /tmp/aws_train_worker.sh
+          {exports}
+          exec /tmp/aws_train_worker.sh
+          __DUCKCHESS_TRAIN__"""
+
+          print(json.dumps({
+              "commands": [bootstrap],
+              "executionTimeout": [str(max_seconds)],
+          }))
+          PY
+
+          COMMAND_ID="$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "DuckChess AWS GPU NNUE Training (${RUN_ID})" \
+            --timeout-seconds 600 \
+            --parameters "file://${PARAMS_FILE}" \
+            --query 'Command.CommandId' \
+            --output text)"
+
+          echo "SSM CommandId: ${COMMAND_ID}"
+          echo "Polling for completion (self-destruct timer: ${MAX_HOURS}h)..."
+
+          refresh_aws_creds() {
+            if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+              return 0
+            fi
+            local jwt creds_json
+            jwt="$(curl -fsSL -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            creds_json="$(aws sts assume-role-with-web-identity \
+              --region "${AWS_REGION}" \
+              --role-arn "${AWS_ROLE_ARN}" \
+              --role-session-name "duckchess-train-${RUN_ID}" \
+              --web-identity-token "${jwt}" \
+              --duration-seconds 3600 \
+              --output json)"
+            export AWS_ACCESS_KEY_ID="$(CREDS="${creds_json}" python3 -c 'import json,os; print(json.loads(os.environ["CREDS"])["Credentials"]["AccessKeyId"])')"
+            export AWS_SECRET_ACCESS_KEY="$(CREDS="${creds_json}" python3 -c 'import json,os; print(json.loads(os.environ["CREDS"])["Credentials"]["SecretAccessKey"])')"
+            export AWS_SESSION_TOKEN="$(CREDS="${creds_json}" python3 -c 'import json,os; print(json.loads(os.environ["CREDS"])["Credentials"]["SessionToken"])')"
+            echo "::add-mask::${AWS_ACCESS_KEY_ID}"
+            echo "::add-mask::${AWS_SECRET_ACCESS_KEY}"
+            echo "::add-mask::${AWS_SESSION_TOKEN}"
+          }
+
+          STATUS="Pending"
+          OUT_JSON=""
+          DEADLINE=$(( $(date +%s) + MAX_HOURS * 3600 + 180 ))
+          LAST_REFRESH=$(date +%s)
+          POLL_COUNT=0
+
+          while (( $(date +%s) < DEADLINE )); do
+            sleep 20
+            POLL_COUNT=$((POLL_COUNT + 1))
+
+            if (( $(date +%s) - LAST_REFRESH >= 2400 )); then
+              echo "  [$(date -u +%H:%M:%SZ)] Refreshing AWS OIDC session credentials..."
+              refresh_aws_creds
+              LAST_REFRESH=$(date +%s)
+            fi
+
+            OUT_JSON="$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --output json 2>/dev/null || true)"
+
+            if [[ -n "${OUT_JSON}" ]]; then
+              STATUS="$(OUT_JSON="${OUT_JSON}" python3 -c 'import json,os; print(json.loads(os.environ["OUT_JSON"]).get("Status",""))')"
+            else
+              STATUS="Pending"
+            fi
+
+            if (( POLL_COUNT % 6 == 0 )); then
+              echo "  [$(date -u +%H:%M:%SZ)] SSM status: ${STATUS}"
+            fi
+
+            case "${STATUS}" in
+              Pending|InProgress|Delayed|"")
+                STATE="$(aws ec2 describe-instances \
+                  --region "${AWS_REGION}" \
+                  --instance-ids "${INSTANCE_ID}" \
+                  --query 'Reservations[0].Instances[0].State.Name' \
+                  --output text 2>/dev/null || true)"
+                if [[ "${STATE}" == "terminated" || "${STATE}" == "shutting-down" ]]; then
+                  echo "Error: GPU instance ${INSTANCE_ID} terminated unexpectedly (Spot interruption or self-destruct timeout)." >&2
+                  STATUS="InstanceTerminated"
+                  break
+                fi
+                ;;
+              *)
+                break
+                ;;
+            esac
+          done
+
+          echo "SSM final status: ${STATUS}"
+          OUT_JSON="${OUT_JSON:-}" python3 - <<'PY'
+          import json, os, sys
+          data = json.loads(os.environ.get("OUT_JSON") or "{}")
+          stdout = data.get("StandardOutputContent", "")
+          stderr = data.get("StandardErrorContent", "")
+          if stdout:
+              print("--- SSM stdout (truncated to 24KB by SSM; full log in S3) ---")
+              print(stdout)
+          if stderr:
+              print("--- SSM stderr ---", file=sys.stderr)
+              print(stderr, file=sys.stderr)
+          PY
+
+          echo "ssm_status=${STATUS}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p artifacts
+          if aws s3 cp --region "${AWS_REGION}" "s3://${BUCKET}/models/${RUN_ID}/summary.md" artifacts/summary.md 2>/dev/null; then
+            cat artifacts/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## AWS GPU Training Failed (No Summary Uploaded)"
+              echo ""
+              echo "- **SSM Status**: \`${STATUS}\`"
+              echo "- **Instance**: \`${INSTANCE_ID}\`"
+              echo "- **S3 Prefix**: \`s3://${BUCKET}/models/${RUN_ID}/\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          aws s3 cp --region "${AWS_REGION}" "s3://${BUCKET}/models/${RUN_ID}/train.log" artifacts/train.log 2>/dev/null || true
+
+          if [[ "${STATUS}" != "Success" ]]; then
+            echo "Error: GPU training failed (SSM status: ${STATUS})." >&2
+            exit 1
+          fi
+
+          aws s3 cp --region "${AWS_REGION}" "s3://${BUCKET}/models/${RUN_ID}/net.bin" artifacts/net.bin
+          ls -lh artifacts/net.bin
+
+      - name: Upload trained net.bin as GitHub Actions artifact
+        if: steps.train.outputs.ssm_status == 'Success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: duckchess-nnue-${{ steps.config.outputs.run_id }}
+          path: |
+            artifacts/net.bin
+            artifacts/summary.md
+            artifacts/train.log
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Refresh AWS credentials for cleanup
+        if: always() && steps.launch.outputs.instance_id != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ steps.config.outputs.aws_region }}
+
+      - name: Terminate ephemeral GPU EC2 worker
+        if: always() && steps.launch.outputs.instance_id != ''
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          MARKET: ${{ steps.launch.outputs.market }}
+        run: |
+          set -euo pipefail
+          echo "Terminating ephemeral GPU EC2 instance ${INSTANCE_ID}..."
+          aws ec2 terminate-instances --region "${AWS_REGION}" --instance-ids "${INSTANCE_ID}" >/dev/null
+          aws ec2 wait instance-terminated --region "${AWS_REGION}" --instance-ids "${INSTANCE_ID}"
+          FINAL_STATE="$(aws ec2 describe-instances \
+            --region "${AWS_REGION}" \
+            --instance-ids "${INSTANCE_ID}" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)"
+          echo "Verified GPU instance ${INSTANCE_ID} state: ${FINAL_STATE}"
+          {
+            echo ""
+            echo "---"
+            echo "Ephemeral GPU worker \`${INSTANCE_ID}\` (\`${INSTANCE_TYPE}\`, \`${MARKET}\`) verified **${FINAL_STATE}**."
+          } >> "$GITHUB_STEP_SUMMARY"

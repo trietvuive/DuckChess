@@ -1,0 +1,356 @@
+# Build and deploy the 24/7 Lichess bot container to AWS EC2 via ECR + SSM.
+# Runs automatically after CI succeeds on master, or manually via workflow_dispatch.
+
+name: Deploy Lichess Bot
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref (branch, tag, or commit SHA) to deploy
+        type: string
+        default: "master"
+      threads:
+        description: UCI Threads override (DUCKCHESS_THREADS)
+        type: string
+        default: "3"
+      hash:
+        description: UCI Hash size in MB override (DUCKCHESS_HASH)
+        type: string
+        default: "1024"
+      move_overhead:
+        description: Optional UCI Move Overhead ms override (blank = config.docker.yml default)
+        type: string
+        default: ""
+      rustflags:
+        description: RUSTFLAGS passed to Docker build
+        type: string
+        default: "-C target-cpu=x86-64-v4"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-bot
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy to AWS EC2
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check AWS configuration
+        id: config
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          AWS_ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+          INPUT_THREADS: ${{ inputs.threads }}
+          INPUT_HASH: ${{ inputs.hash }}
+          INPUT_MOVE_OVERHEAD: ${{ inputs.move_overhead }}
+          INPUT_RUSTFLAGS: ${{ inputs.rustflags }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AWS_ROLE_ARN}" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Lichess Bot Deploy Skipped"
+              echo ""
+              echo "Repository variable \`AWS_ROLE_ARN\` is not configured yet, so AWS deployment was skipped cleanly."
+              echo ""
+              echo "To enable 24/7 EC2 auto-deploy, apply Terraform (\`infra/README.md\`) and set these repository variables:"
+              echo "- \`AWS_ROLE_ARN\` (Terraform output \`github_actions_role_arn\`)"
+              echo "- \`AWS_REGION\` (default: \`us-east-1\`)"
+              echo "- \`AWS_ECR_REPOSITORY\` (default: \`duckchess-bot\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          REGION="${AWS_REGION:-us-east-1}"
+          ECR_REPO="${AWS_ECR_REPOSITORY:-duckchess-bot}"
+          THREADS="${INPUT_THREADS:-3}"
+          HASH="${INPUT_HASH:-1024}"
+          MOVE_OVERHEAD="${INPUT_MOVE_OVERHEAD:-}"
+          RUSTFLAGS="${INPUT_RUSTFLAGS:--C target-cpu=x86-64-v4}"
+
+          if [[ ! "$THREADS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: threads must be a positive integer (got '$THREADS')" >&2
+            exit 1
+          fi
+          if [[ ! "$HASH" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: hash must be a positive integer (got '$HASH')" >&2
+            exit 1
+          fi
+          if [[ -n "$MOVE_OVERHEAD" && ! "$MOVE_OVERHEAD" =~ ^[0-9]+$ ]]; then
+            echo "Error: move_overhead must be a non-negative integer (got '$MOVE_OVERHEAD')" >&2
+            exit 1
+          fi
+
+          {
+            echo "configured=true"
+            echo "aws_region=${REGION}"
+            echo "ecr_repo=${ECR_REPO}"
+            echo "threads=${THREADS}"
+            echo "hash=${HASH}"
+            echo "move_overhead=${MOVE_OVERHEAD}"
+            echo "rustflags=${RUSTFLAGS}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && (inputs.ref || 'master') || github.event.workflow_run.head_sha }}
+
+      - name: Configure AWS credentials (OIDC)
+        if: steps.config.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ steps.config.outputs.aws_region }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        if: steps.config.outputs.configured == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        id: build-push
+        if: steps.config.outputs.configured == 'true'
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPO: ${{ steps.config.outputs.ecr_repo }}
+          RUSTFLAGS: ${{ steps.config.outputs.rustflags }}
+        run: |
+          set -euo pipefail
+          FULL_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          IMAGE_SHA="${ECR_REGISTRY}/${ECR_REPO}:sha-${SHORT_SHA}"
+          IMAGE_LATEST="${ECR_REGISTRY}/${ECR_REPO}:latest"
+
+          echo "Building ${IMAGE_SHA} with RUSTFLAGS='${RUSTFLAGS}'..."
+          docker build \
+            --build-arg "RUSTFLAGS=${RUSTFLAGS}" \
+            -t "${IMAGE_SHA}" \
+            -t "${IMAGE_LATEST}" \
+            .
+
+          docker push "${IMAGE_SHA}"
+          docker push "${IMAGE_LATEST}"
+
+          {
+            echo "full_sha=${FULL_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "image_sha=${IMAGE_SHA}"
+            echo "image_latest=${IMAGE_LATEST}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Deploy container to Bot EC2 via SSM
+        if: steps.config.outputs.configured == 'true'
+        env:
+          AWS_REGION: ${{ steps.config.outputs.aws_region }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_SHA: ${{ steps.build-push.outputs.image_sha }}
+          FULL_SHA: ${{ steps.build-push.outputs.full_sha }}
+          SHORT_SHA: ${{ steps.build-push.outputs.short_sha }}
+          RUSTFLAGS: ${{ steps.config.outputs.rustflags }}
+          BOT_THREADS: ${{ steps.config.outputs.threads }}
+          BOT_HASH: ${{ steps.config.outputs.hash }}
+          BOT_MOVE_OVERHEAD: ${{ steps.config.outputs.move_overhead }}
+        run: |
+          set -euo pipefail
+
+          INSTANCE_ID="$(aws ec2 describe-instances \
+            --region "${AWS_REGION}" \
+            --filters \
+              "Name=tag:Project,Values=DuckChess" \
+              "Name=tag:Role,Values=lichess-bot" \
+              "Name=instance-state-name,Values=running" \
+            --query 'Reservations[].Instances[].InstanceId' \
+            --output text | awk '{print $1}')"
+
+          if [[ -z "${INSTANCE_ID}" || "${INSTANCE_ID}" == "None" ]]; then
+            echo "Error: No running EC2 instance found with tags Project=DuckChess, Role=lichess-bot in ${AWS_REGION}." >&2
+            exit 1
+          fi
+          echo "Target bot EC2 instance: ${INSTANCE_ID}"
+
+          PING_STATUS="$(aws ssm describe-instance-information \
+            --region "${AWS_REGION}" \
+            --filters "Key=InstanceIds,Values=${INSTANCE_ID}" \
+            --query 'InstanceInformationList[0].PingStatus' \
+            --output text || true)"
+          if [[ "${PING_STATUS}" != "Online" ]]; then
+            echo "Error: SSM agent on ${INSTANCE_ID} is not Online (status: '${PING_STATUS}')." >&2
+            exit 1
+          fi
+
+          PARAMS_FILE="$(mktemp)"
+          trap 'rm -f "$PARAMS_FILE"' EXIT
+
+          python3 - <<'PY' > "$PARAMS_FILE"
+          import json
+          import os
+          import shlex
+
+          remote_script = (
+              r"""/usr/bin/env bash -euo pipefail <<'__DUCKCHESS_DEPLOY__'
+          set +x
+
+          AWS_REGION=__AWS_REGION__
+          ECR_REGISTRY=__ECR_REGISTRY__
+          IMAGE_URI=__IMAGE_SHA__
+          BOT_THREADS=__BOT_THREADS__
+          BOT_HASH=__BOT_HASH__
+          BOT_MOVE_OVERHEAD=__BOT_MOVE_OVERHEAD__
+
+          echo "Logging into ECR (${ECR_REGISTRY})..."
+          aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
+
+          echo "Pulling ${IMAGE_URI}..."
+          docker pull "${IMAGE_URI}"
+
+          echo "Fetching /duckchess/lichess-token from SSM Parameter Store..."
+          TOKEN="$(aws ssm get-parameter --region "${AWS_REGION}" --name "/duckchess/lichess-token" --with-decryption --query 'Parameter.Value' --output text)"
+          TOKEN="$(printf '%s' "${TOKEN}" | tr -d '\r\n')"
+          case "${TOKEN}" in
+            ""|"REPLACE_ME"|"SET_VIA_ENV"|"lip_your_token_here")
+              echo "ERROR: /duckchess/lichess-token is unset or still a placeholder. Update it via aws ssm put-parameter before deploying." >&2
+              exit 1
+              ;;
+          esac
+
+          ENV_FILE="/run/duckchess-bot.env"
+          umask 077
+          cleanup() {
+            rm -f "${ENV_FILE}"
+          }
+          trap cleanup EXIT
+
+          {
+            printf 'LICHESS_BOT_TOKEN=%s\n' "${TOKEN}"
+            printf 'DUCKCHESS_THREADS=%s\n' "${BOT_THREADS}"
+            printf 'DUCKCHESS_HASH=%s\n' "${BOT_HASH}"
+            if [[ -n "${BOT_MOVE_OVERHEAD}" ]]; then
+              printf 'DUCKCHESS_MOVE_OVERHEAD=%s\n' "${BOT_MOVE_OVERHEAD}"
+            fi
+          } > "${ENV_FILE}"
+          chmod 600 "${ENV_FILE}"
+          unset TOKEN
+
+          echo "Replacing duck-chess-bot container..."
+          docker stop -t 15 duck-chess-bot 2>/dev/null || true
+          docker rm -f duck-chess-bot 2>/dev/null || true
+
+          docker run -d \
+            --name duck-chess-bot \
+            --restart unless-stopped \
+            --init \
+            --log-driver json-file \
+            --log-opt max-size=20m \
+            --log-opt max-file=5 \
+            --env-file "${ENV_FILE}" \
+            "${IMAGE_URI}"
+
+          rm -f "${ENV_FILE}"
+
+          echo "Waiting 10s to verify container startup..."
+          sleep 10
+          RUNNING="$(docker inspect -f '{{.State.Running}}' duck-chess-bot 2>/dev/null || echo false)"
+          RESTARTING="$(docker inspect -f '{{.State.Restarting}}' duck-chess-bot 2>/dev/null || echo false)"
+          if [[ "${RUNNING}" != "true" || "${RESTARTING}" == "true" ]]; then
+            echo "ERROR: duck-chess-bot failed health startup check (Running=${RUNNING}, Restarting=${RESTARTING})" >&2
+            docker logs --tail 50 duck-chess-bot >&2 || true
+            exit 1
+          fi
+
+          docker image prune -f --filter "until=168h" >/dev/null 2>&1 || true
+          echo "DEPLOY_OK container=duck-chess-bot running=${RUNNING} image=${IMAGE_URI}"
+          __DUCKCHESS_DEPLOY__"""
+              .replace("__AWS_REGION__", shlex.quote(os.environ["AWS_REGION"]))
+              .replace("__ECR_REGISTRY__", shlex.quote(os.environ["ECR_REGISTRY"]))
+              .replace("__IMAGE_SHA__", shlex.quote(os.environ["IMAGE_SHA"]))
+              .replace("__BOT_THREADS__", shlex.quote(os.environ["BOT_THREADS"]))
+              .replace("__BOT_HASH__", shlex.quote(os.environ["BOT_HASH"]))
+              .replace("__BOT_MOVE_OVERHEAD__", shlex.quote(os.environ["BOT_MOVE_OVERHEAD"]))
+          )
+
+          print(json.dumps({
+              "commands": [remote_script],
+              "executionTimeout": ["300"],
+          }))
+          PY
+
+          COMMAND_ID="$(aws ssm send-command \
+            --region "${AWS_REGION}" \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy DuckChess Lichess bot (${SHORT_SHA})" \
+            --timeout-seconds 300 \
+            --parameters "file://${PARAMS_FILE}" \
+            --query 'Command.CommandId' \
+            --output text)"
+
+          echo "SSM CommandId: ${COMMAND_ID}"
+
+          STATUS="Pending"
+          for _ in $(seq 1 120); do
+            sleep 3
+            OUT_JSON="$(aws ssm get-command-invocation \
+              --region "${AWS_REGION}" \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --output json 2>/dev/null || true)"
+            if [[ -z "${OUT_JSON}" ]]; then
+              continue
+            fi
+            STATUS="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read()).get("Status",""))' <<< "${OUT_JSON}")"
+            case "${STATUS}" in
+              Pending|InProgress|Delayed|"")
+                continue
+                ;;
+              *)
+                break
+                ;;
+            esac
+          done
+
+          echo "SSM final status: ${STATUS}"
+          OUT_JSON="${OUT_JSON:-}" python3 - <<'PY'
+          import json, os, sys
+          data = json.loads(os.environ.get("OUT_JSON") or "{}")
+          stdout = data.get("StandardOutputContent", "")
+          stderr = data.get("StandardErrorContent", "")
+          if stdout:
+              print("--- SSM stdout ---")
+              print(stdout)
+          if stderr:
+              print("--- SSM stderr ---", file=sys.stderr)
+              print(stderr, file=sys.stderr)
+          PY
+
+          if [[ "${STATUS}" != "Success" ]]; then
+            echo "Error: Bot deployment failed with SSM status '${STATUS}'." >&2
+            exit 1
+          fi
+
+          {
+            echo "### Lichess Bot Deployed"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Commit | \`${FULL_SHA}\` |"
+            echo "| Image | \`${IMAGE_SHA}\` |"
+            echo "| EC2 Instance | \`${INSTANCE_ID}\` (\`${AWS_REGION}\`) |"
+            echo "| RUSTFLAGS | \`${RUSTFLAGS}\` |"
+            echo "| UCI Options | \`Threads=${BOT_THREADS}\`, \`Hash=${BOT_HASH}\`${BOT_MOVE_OVERHEAD:+, \`Move Overhead=${BOT_MOVE_OVERHEAD}\`} |"
+          } >> "$GITHUB_STEP_SUMMARY"

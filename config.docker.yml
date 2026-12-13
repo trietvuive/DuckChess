@@ -48,6 +48,8 @@ engine:
 
   silence_stderr: false
 
+  # Defaults below can be overridden at container start without rebuilding via:
+  # DUCKCHESS_THREADS, DUCKCHESS_HASH, and DUCKCHESS_MOVE_OVERHEAD.
   uci_options:
     Threads: 2
     Hash: 128
