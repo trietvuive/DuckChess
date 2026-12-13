@@ -1,7 +1,9 @@
 # Ephemeral GPU NNUE training runner using Launch Template `duckchess-train-worker`.
-# Tries Spot first with automatic On-Demand fallback, sets a hard OS self-destruct timer,
-# executes scripts/aws_train_worker.sh via SSM, uploads net.bin + checkpoints + logs to S3
-# and as a GitHub Actions artifact, and always terminates the GPU EC2 instance.
+# Tries Spot g6.2xlarge -> Spot g5.2xlarge -> On-Demand fallback (if quota permits),
+# sets a hard OS self-destruct timer, executes scripts/aws_train_worker.sh via SSM
+# on local 450 GB NVMe with periodic + Spot-interruption checkpoint sync to S3,
+# uploads net.bin + checkpoints + logs to S3 and as a GitHub Actions artifact,
+# and always terminates the GPU EC2 instance.
 
 name: AWS GPU NNUE Training
 
@@ -16,20 +18,36 @@ on:
         description: Number of NNUE training superbatches
         type: string
         default: "400"
+      s3_dataset_prefix:
+        description: S3 prefix containing .binpack/.binpack.zst files (auto-cached with test80-2024 Jan-Apr .zst if empty)
+        type: string
+        default: "datasets/test80-2024/"
+      validation_dataset_key:
+        description: S3 key for held-out validation .binpack/.binpack.zst passed to --val-data (empty to disable)
+        type: string
+        default: "datasets/test80-2024-val.binpack"
       dataset_url:
-        description: Dataset URL (downloaded & cached to S3 if s3_dataset_key is absent)
+        description: Optional override URL(s) (space-separated) if s3_dataset_prefix is empty (empty = default test80-2024 Jan-Apr)
         type: string
-        default: "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-01-jan-2tb7p.min-v2.v6.binpack.zst"
-      s3_dataset_key:
-        description: S3 key under the artifacts bucket for the cached uncompressed .binpack dataset
+        default: ""
+      buffer_mb:
+        description: Shuffle buffer size in MiB (default 6144 for 32 GiB g6.2xlarge/g5.2xlarge; auto-capped on smaller hosts)
         type: string
-        default: "datasets/test80-2024-01.binpack"
+        default: "6144"
+      resume_run_id:
+        description: Optional previous RUN_ID (e.g. 123456789-1) to resume from S3 checkpoints via --resume
+        type: string
+        default: ""
       instance_type:
-        description: GPU EC2 instance type (Launch Template default is g5.xlarge, NVIDIA A10G 24 GB)
+        description: Primary GPU EC2 instance type (default g6.2xlarge = NVIDIA L4 24 GB, 8 vCPU, 32 GiB RAM, 450 GB NVMe)
         type: string
-        default: "g5.xlarge"
+        default: "g6.2xlarge"
+      fallback_instance_type:
+        description: Fallback GPU instance type if primary Spot capacity is unavailable (default g5.2xlarge A10G; empty to disable)
+        type: string
+        default: "g5.2xlarge"
       use_spot:
-        description: Request Spot capacity first (automatically falls back to On-Demand on capacity errors)
+        description: Request Spot first (primary Spot -> fallback Spot -> On-Demand fallback if On-Demand quota permits)
         type: boolean
         default: true
       max_hours:
@@ -47,7 +65,7 @@ permissions:
 
 jobs:
   aws-train:
-    name: AWS GPU Train (${{ inputs.instance_type || 'g5.xlarge' }})
+    name: AWS GPU Train (${{ inputs.instance_type || 'g6.2xlarge' }})
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -60,7 +78,12 @@ jobs:
           INPUT_REF: ${{ inputs.ref }}
           INPUT_SUPERBATCHES: ${{ inputs.superbatches }}
           INPUT_MAX_HOURS: ${{ inputs.max_hours }}
-          INPUT_S3_DATASET_KEY: ${{ inputs.s3_dataset_key }}
+          INPUT_BUFFER_MB: ${{ inputs.buffer_mb }}
+          INPUT_S3_DATASET_PREFIX: ${{ inputs.s3_dataset_prefix }}
+          INPUT_VALIDATION_DATASET_KEY: ${{ inputs.validation_dataset_key }}
+          INPUT_RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          INPUT_INSTANCE_TYPE: ${{ inputs.instance_type }}
+          INPUT_FALLBACK_INSTANCE_TYPE: ${{ inputs.fallback_instance_type }}
         run: |
           set -euo pipefail
 
@@ -73,7 +96,12 @@ jobs:
           TRAIN_REF="${INPUT_REF:-master}"
           SUPERBATCHES="${INPUT_SUPERBATCHES:-400}"
           MAX_HOURS="${INPUT_MAX_HOURS:-5}"
-          S3_DATASET_KEY="${INPUT_S3_DATASET_KEY#/}"
+          BUFFER_MB="${INPUT_BUFFER_MB:-6144}"
+          S3_DATASET_PREFIX="${INPUT_S3_DATASET_PREFIX#/}"
+          VALIDATION_DATASET_KEY="${INPUT_VALIDATION_DATASET_KEY#/}"
+          RESUME_RUN_ID="${INPUT_RESUME_RUN_ID// /}"
+          INSTANCE_TYPE="${INPUT_INSTANCE_TYPE:-g6.2xlarge}"
+          FALLBACK_INSTANCE_TYPE="${INPUT_FALLBACK_INSTANCE_TYPE// /}"
 
           if [[ ! "$SUPERBATCHES" =~ ^[1-9][0-9]*$ ]]; then
             echo "Error: superbatches must be a positive integer (got '${SUPERBATCHES}')." >&2
@@ -83,8 +111,19 @@ jobs:
             echo "Error: max_hours must be an integer between 1 and 6 (got '${MAX_HOURS}')." >&2
             exit 1
           fi
-          if [[ -z "$S3_DATASET_KEY" ]]; then
-            echo "Error: s3_dataset_key must not be empty." >&2
+          if [[ ! "$BUFFER_MB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: buffer_mb must be a positive integer (got '${BUFFER_MB}')." >&2
+            exit 1
+          fi
+          if [[ -z "$S3_DATASET_PREFIX" ]]; then
+            echo "Error: s3_dataset_prefix must not be empty." >&2
+            exit 1
+          fi
+          if [[ "$S3_DATASET_PREFIX" != */ && "$S3_DATASET_PREFIX" != *.binpack && "$S3_DATASET_PREFIX" != *.binpack.zst ]]; then
+            S3_DATASET_PREFIX="${S3_DATASET_PREFIX}/"
+          fi
+          if [[ -n "$RESUME_RUN_ID" && ! "$RESUME_RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: resume_run_id contains invalid characters (got '${RESUME_RUN_ID}')." >&2
             exit 1
           fi
 
@@ -94,7 +133,12 @@ jobs:
             echo "train_ref=${TRAIN_REF}"
             echo "superbatches=${SUPERBATCHES}"
             echo "max_hours=${MAX_HOURS}"
-            echo "s3_dataset_key=${S3_DATASET_KEY}"
+            echo "buffer_mb=${BUFFER_MB}"
+            echo "s3_dataset_prefix=${S3_DATASET_PREFIX}"
+            echo "validation_dataset_key=${VALIDATION_DATASET_KEY}"
+            echo "resume_run_id=${RESUME_RUN_ID}"
+            echo "instance_type=${INSTANCE_TYPE}"
+            echo "fallback_instance_type=${FALLBACK_INSTANCE_TYPE}"
             echo "run_id=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           } >> "$GITHUB_OUTPUT"
 
@@ -142,7 +186,8 @@ jobs:
         id: launch
         env:
           AWS_REGION: ${{ steps.config.outputs.aws_region }}
-          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          INSTANCE_TYPE: ${{ steps.config.outputs.instance_type }}
+          FALLBACK_INSTANCE_TYPE: ${{ steps.config.outputs.fallback_instance_type }}
           USE_SPOT: ${{ inputs.use_spot }}
           MAX_HOURS: ${{ steps.config.outputs.max_hours }}
           RUN_ID: ${{ steps.config.outputs.run_id }}
@@ -160,60 +205,95 @@ jobs:
           fi
           EOF
 
-          COMMON_ARGS=(
-            --region "${AWS_REGION}"
-            --launch-template 'LaunchTemplateName=duckchess-train-worker,Version=$Latest'
-            --instance-type "${INSTANCE_TYPE}"
-            --count 1
-            --user-data "file://${USER_DATA_FILE}"
-            --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=DuckChess},{Key=Role,Value=train-worker},{Key=Name,Value=duckchess-train-${RUN_ID}},{Key=GitHubRunId,Value=${RUN_ID}}]"
-            --query 'Instances[0].InstanceId'
-            --output text
-          )
-
-          MARKET_USED="on-demand"
           INSTANCE_ID=""
+          INSTANCE_TYPE_USED=""
+          MARKET_USED=""
 
-          if [[ "${USE_SPOT}" == "true" ]]; then
-            echo "Requesting Spot GPU instance (${INSTANCE_TYPE}) from Launch Template duckchess-train-worker..."
-            SPOT_ERR="$(mktemp)"
-            set +e
-            INSTANCE_ID="$(aws ec2 run-instances \
-              "${COMMON_ARGS[@]}" \
-              --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' \
-              2>"${SPOT_ERR}")"
-            SPOT_RC=$?
-            set -e
-            if [[ "$SPOT_RC" -eq 0 && -n "${INSTANCE_ID}" && "${INSTANCE_ID}" != "None" ]]; then
-              MARKET_USED="spot"
-            else
-              ERR_MSG="$(cat "${SPOT_ERR}")"
-              rm -f "${SPOT_ERR}"
-              if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|VcpuLimitExceeded|SpotInstanceCountLimitExceeded|Unsupported' <<< "${ERR_MSG}"; then
-                echo "::warning::Spot GPU launch failed (${ERR_MSG}); falling back to On-Demand..."
-                INSTANCE_ID=""
-              else
-                echo "Error launching Spot GPU instance: ${ERR_MSG}" >&2
-                exit 1
-              fi
+          try_launch_instance() {
+            local req_type="$1"
+            local req_market="$2"
+            local err_file rc out err_msg
+
+            err_file="$(mktemp)"
+            local args=(
+              --region "${AWS_REGION}"
+              --launch-template 'LaunchTemplateName=duckchess-train-worker,Version=$Latest'
+              --instance-type "${req_type}"
+              --count 1
+              --user-data "file://${USER_DATA_FILE}"
+              --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=DuckChess},{Key=Role,Value=train-worker},{Key=Name,Value=duckchess-train-${RUN_ID}},{Key=GitHubRunId,Value=${RUN_ID}},{Key=Market,Value=${req_market}}]"
+              --query 'Instances[0].InstanceId'
+              --output text
+            )
+            if [[ "${req_market}" == "spot" ]]; then
+              args+=(--instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}')
             fi
-            rm -f "${SPOT_ERR}" || true
+
+            echo "Requesting ${req_market} GPU instance (${req_type}) from Launch Template duckchess-train-worker..."
+            set +e
+            out="$(aws ec2 run-instances "${args[@]}" 2>"${err_file}")"
+            rc=$?
+            set -e
+
+            if [[ "$rc" -eq 0 && -n "${out}" && "${out}" != "None" ]]; then
+              rm -f "${err_file}"
+              INSTANCE_ID="${out}"
+              INSTANCE_TYPE_USED="${req_type}"
+              MARKET_USED="${req_market}"
+              return 0
+            fi
+
+            err_msg="$(cat "${err_file}")"
+            rm -f "${err_file}"
+            if grep -qE 'InsufficientInstanceCapacity|SpotMaxPriceTooLow|MaxSpotInstanceCountExceeded|InstanceLimitExceeded|VcpuLimitExceeded|SpotInstanceCountLimitExceeded|Unsupported' <<< "${err_msg}"; then
+              echo "::warning::${req_market} launch for ${req_type} failed (${err_msg}); trying next fallback..."
+              return 2
+            fi
+
+            echo "Error launching ${req_market} GPU instance (${req_type}): ${err_msg}" >&2
+            exit 1
+          }
+
+          HAS_FALLBACK=0
+          if [[ -n "${FALLBACK_INSTANCE_TYPE}" && "${FALLBACK_INSTANCE_TYPE}" != "${INSTANCE_TYPE}" ]]; then
+            HAS_FALLBACK=1
           fi
 
-          if [[ -z "${INSTANCE_ID}" ]]; then
-            echo "Requesting On-Demand GPU instance (${INSTANCE_TYPE}) from Launch Template duckchess-train-worker..."
-            INSTANCE_ID="$(aws ec2 run-instances "${COMMON_ARGS[@]}")"
-            MARKET_USED="on-demand"
+          if [[ "${USE_SPOT}" == "true" ]]; then
+            # 1. Primary Spot (e.g. g6.2xlarge NVIDIA L4)
+            try_launch_instance "${INSTANCE_TYPE}" "spot" || [[ $? -eq 2 ]]
+
+            # 2. Fallback Spot (e.g. g5.2xlarge NVIDIA A10G)
+            if [[ -z "${INSTANCE_ID}" && "${HAS_FALLBACK}" -eq 1 ]]; then
+              try_launch_instance "${FALLBACK_INSTANCE_TYPE}" "spot" || [[ $? -eq 2 ]]
+            fi
+
+            # 3. Primary On-Demand fallback (succeeds if On-Demand quota L-DB2E81BA permits)
+            if [[ -z "${INSTANCE_ID}" ]]; then
+              try_launch_instance "${INSTANCE_TYPE}" "on-demand" || [[ $? -eq 2 ]]
+            fi
+
+            # 4. Fallback On-Demand
+            if [[ -z "${INSTANCE_ID}" && "${HAS_FALLBACK}" -eq 1 ]]; then
+              try_launch_instance "${FALLBACK_INSTANCE_TYPE}" "on-demand" || [[ $? -eq 2 ]]
+            fi
+          else
+            # On-Demand only: primary -> fallback
+            try_launch_instance "${INSTANCE_TYPE}" "on-demand" || [[ $? -eq 2 ]]
+            if [[ -z "${INSTANCE_ID}" && "${HAS_FALLBACK}" -eq 1 ]]; then
+              try_launch_instance "${FALLBACK_INSTANCE_TYPE}" "on-demand" || [[ $? -eq 2 ]]
+            fi
           fi
 
           if [[ -z "${INSTANCE_ID}" || "${INSTANCE_ID}" == "None" ]]; then
-            echo "Error: failed to obtain GPU EC2 InstanceId." >&2
+            echo "Error: failed to obtain GPU EC2 InstanceId after trying primary (${INSTANCE_TYPE}) and fallback (${FALLBACK_INSTANCE_TYPE:-none}). Check Spot capacity and GPU vCPU quotas (Spot L-3819A6DF / On-Demand L-DB2E81BA)." >&2
             exit 1
           fi
 
-          echo "Launched GPU EC2 instance: ${INSTANCE_ID} (${INSTANCE_TYPE}, ${MARKET_USED}, self-destruct=${MAX_HOURS}h)"
+          echo "Launched GPU EC2 instance: ${INSTANCE_ID} (${INSTANCE_TYPE_USED}, ${MARKET_USED}, self-destruct=${MAX_HOURS}h)"
           {
             echo "instance_id=${INSTANCE_ID}"
+            echo "instance_type=${INSTANCE_TYPE_USED}"
             echo "market=${MARKET_USED}"
           } >> "$GITHUB_OUTPUT"
 
@@ -259,13 +339,18 @@ jobs:
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           AWS_REGION: ${{ steps.config.outputs.aws_region }}
           INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
+          INSTANCE_TYPE_USED: ${{ steps.launch.outputs.instance_type }}
+          MARKET_USED: ${{ steps.launch.outputs.market }}
           BUCKET: ${{ steps.config.outputs.bucket }}
           RUN_ID: ${{ steps.config.outputs.run_id }}
           TRAIN_REF: ${{ steps.config.outputs.train_ref }}
           TRAIN_SHA: ${{ steps.sha.outputs.train_sha }}
           SUPERBATCHES: ${{ steps.config.outputs.superbatches }}
           DATASET_URL: ${{ inputs.dataset_url }}
-          S3_DATASET_KEY: ${{ steps.config.outputs.s3_dataset_key }}
+          S3_DATASET_PREFIX: ${{ steps.config.outputs.s3_dataset_prefix }}
+          VALIDATION_DATASET_KEY: ${{ steps.config.outputs.validation_dataset_key }}
+          BUFFER_MB: ${{ steps.config.outputs.buffer_mb }}
+          RESUME_RUN_ID: ${{ steps.config.outputs.resume_run_id }}
           MAX_HOURS: ${{ steps.config.outputs.max_hours }}
           EXTRA_ARGS: ${{ inputs.extra_args }}
         run: |
@@ -288,8 +373,13 @@ jobs:
               ("TRAIN_LABEL", os.environ["TRAIN_REF"]),
               ("SUPERBATCHES", os.environ["SUPERBATCHES"]),
               ("DATASET_URL", os.environ["DATASET_URL"]),
-              ("S3_DATASET_KEY", os.environ["S3_DATASET_KEY"]),
+              ("S3_DATASET_PREFIX", os.environ["S3_DATASET_PREFIX"]),
+              ("VALIDATION_DATASET_KEY", os.environ["VALIDATION_DATASET_KEY"]),
+              ("BUFFER_MB", os.environ["BUFFER_MB"]),
+              ("RESUME_RUN_ID", os.environ["RESUME_RUN_ID"]),
               ("EXTRA_ARGS", os.environ["EXTRA_ARGS"]),
+              ("INSTANCE_TYPE_USED", os.environ["INSTANCE_TYPE_USED"]),
+              ("MARKET_USED", os.environ["MARKET_USED"]),
           ]
           exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env_vars)
           s3_script = shlex.quote(
@@ -330,7 +420,7 @@ jobs:
             --output text)"
 
           echo "SSM CommandId: ${COMMAND_ID}"
-          echo "Polling for completion (self-destruct timer: ${MAX_HOURS}h)..."
+          echo "Polling for completion (instance=${INSTANCE_TYPE_USED}/${MARKET_USED}, self-destruct=${MAX_HOURS}h)..."
 
           refresh_aws_creds() {
             if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
@@ -427,18 +517,21 @@ jobs:
             cat artifacts/summary.md >> "$GITHUB_STEP_SUMMARY"
           else
             {
-              echo "## AWS GPU Training Failed (No Summary Uploaded)"
+              echo "## AWS GPU Training Interrupted or Failed"
               echo ""
               echo "- **SSM Status**: \`${STATUS}\`"
-              echo "- **Instance**: \`${INSTANCE_ID}\`"
-              echo "- **S3 Prefix**: \`s3://${BUCKET}/models/${RUN_ID}/\`"
+              echo "- **Instance**: \`${INSTANCE_ID}\` (\`${INSTANCE_TYPE_USED}\`, \`${MARKET_USED}\`)"
+              echo "- **S3 Models Prefix**: \`s3://${BUCKET}/models/${RUN_ID}/\`"
+              echo "- **S3 Checkpoints Prefix**: \`s3://${BUCKET}/checkpoints/${RUN_ID}/\`"
+              echo "- **Resume Hint**: Re-run workflow with \`resume_run_id: ${RUN_ID}\` to continue from the latest synced checkpoint."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
           aws s3 cp --region "${AWS_REGION}" "s3://${BUCKET}/models/${RUN_ID}/train.log" artifacts/train.log 2>/dev/null || true
+          aws s3 cp --region "${AWS_REGION}" "s3://${BUCKET}/models/${RUN_ID}/spot_interrupted.json" artifacts/spot_interrupted.json 2>/dev/null || true
 
           if [[ "${STATUS}" != "Success" ]]; then
-            echo "Error: GPU training failed (SSM status: ${STATUS})." >&2
+            echo "Error: GPU training did not succeed (SSM status: ${STATUS}). Checkpoints synced to s3://${BUCKET}/checkpoints/${RUN_ID}/ (pass resume_run_id=${RUN_ID} to resume)." >&2
             exit 1
           fi
 
@@ -469,7 +562,7 @@ jobs:
         env:
           AWS_REGION: ${{ steps.config.outputs.aws_region }}
           INSTANCE_ID: ${{ steps.launch.outputs.instance_id }}
-          INSTANCE_TYPE: ${{ inputs.instance_type }}
+          INSTANCE_TYPE: ${{ steps.launch.outputs.instance_type }}
           MARKET: ${{ steps.launch.outputs.market }}
         run: |
           set -euo pipefail

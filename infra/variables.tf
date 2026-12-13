@@ -83,13 +83,13 @@ variable "sprt_root_volume_size_gb" {
 }
 
 variable "train_instance_type" {
-  description = "Default EC2 instance type for the ephemeral GPU NNUE training worker launch template (g5.xlarge = NVIDIA A10G 24 GiB VRAM)."
+  description = "Default EC2 instance type for the ephemeral GPU NNUE training worker launch template (g6.2xlarge = NVIDIA L4 24 GiB VRAM, 8 vCPUs, 32 GiB RAM, 450 GB local NVMe; g5.2xlarge A10G is used as Spot fallback in workflows)."
   type        = string
-  default     = "g5.xlarge"
+  default     = "g6.2xlarge"
 }
 
 variable "train_root_volume_size_gb" {
-  description = "Encrypted gp3 root EBS volume size in GiB for ephemeral GPU training workers (holds datasets, checkpoints, and Rust build artifacts)."
+  description = "Encrypted gp3 root EBS volume size in GiB for ephemeral GPU training workers (OS root + fallback storage; g6.2xlarge/g5.2xlarge store datasets, checkpoints, and Rust builds on the free 450 GB local NVMe instance store)."
   type        = number
   default     = 150
 

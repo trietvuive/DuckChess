@@ -4,7 +4,7 @@ Infrastructure-as-Code for running **DuckChess** on AWS with keyless GitHub Acti
 
 - **24/7 Lichess Bot EC2** (`duckchess-lichess-bot`, default `c7a.xlarge` — 4 dedicated AMD Zen 4 vCPUs, 8 GiB RAM) running the Dockerized `lichess-bot` + `duck_chess` engine.
 - **Ephemeral 64-vCPU SPRT Worker Launch Template** (`duckchess-sprt-worker`, default `c7a.16xlarge`) for fast `fastchess` SPRT runs with Spot + On-Demand fallback and OS-level self-destruct timers.
-- **Ephemeral GPU NNUE Training Worker Launch Template** (`duckchess-train-worker`, default `g5.xlarge` — NVIDIA A10G 24 GiB VRAM) using the AWS Deep Learning Base OSS Nvidia Driver GPU AMI.
+- **Ephemeral GPU NNUE Training Worker Launch Template** (`duckchess-train-worker`, default `g6.2xlarge` — NVIDIA L4 24 GiB VRAM, 8 vCPUs, 32 GiB RAM, 450 GB local NVMe; with `g5.2xlarge` A10G Spot fallback) using the AWS Deep Learning Base OSS Nvidia Driver GPU AMI.
 - **ECR Repository** (`duckchess-bot`, lifecycle policy keeping the last 10 images) & **S3 Artifacts Bucket** (`duckchess-artifacts-<account>-<region>`, private SSE-S3, expiring `sprt-logs/` after 30 days and `checkpoints/` after 60 days while retaining `datasets/`, `books/`, and `models/`).
 - **SSM Parameter Store Secret** (`/duckchess/lichess-token`, `SecureString`) so the Lichess token is never stored in GitHub or Docker images.
 - **AWS Budgets Monthly Guardrail** (email alerts at 50%, 80%, 100% actual and 100% forecasted monthly spend).
@@ -20,9 +20,9 @@ Designed to deliver strong performance while staying comfortably within **~$200�
 | 24/7 Lichess Bot | `c7a.xlarge` (4 Zen 4 vCPU, 8 GiB RAM, 30 GB `gp3`) | On-Demand 24/7 | ~$148/mo (+ ~$2.40 EBS) |
 | Optional Bot Upgrade | `c7a.2xlarge` (8 Zen 4 vCPU, 16 GiB RAM) | On-Demand 24/7 | ~$296/mo |
 | Ephemeral SPRT Worker | `c7a.16xlarge` (64 Zen 4 vCPU, 50 GB `gp3`) | Spot (~$0.90–1.30/hr) / On-Demand (~$3.28/hr) | ~$1–2 per 30–60 min run |
-| Ephemeral GPU Trainer | `g5.xlarge` (NVIDIA A10G 24 GiB, 150 GB `gp3`) | Spot (~$0.35–0.50/hr) / On-Demand (~$1.01/hr) | ~$2–4 per 4–6 hr run |
-| Storage & Logs | S3 artifacts + ECR (10 images) + CloudWatch (30d) | Pay-as-you-go | ~$3–10/mo |
-| **Typical Total** | **24/7 `c7a.xlarge` + ~40 SPRT runs + ~15 GPU runs/mo** | **Mixed** | **~$220–320/mo** |
+| Ephemeral GPU Trainer | `g6.2xlarge` (NVIDIA L4 24 GiB, 8 vCPU, 32 GiB RAM, 450 GB NVMe, 150 GB `gp3`); `g5.2xlarge` A10G fallback | Spot (~$0.71–0.91/hr; `g5.2xlarge` ~$0.50–0.75/hr) / On-Demand (~$0.98/hr) | ~$2.50–4.50 per 3–5 hr run |
+| Storage & Logs | S3 artifacts (compressed `.zst` multi-month datasets ~$0.50–1/mo) + ECR (10 images) + CloudWatch (30d) | Pay-as-you-go | ~$3–10/mo |
+| **Typical Total** | **24/7 `c7a.xlarge` + ~40 SPRT runs + ~15 GPU runs/mo** | **Mixed** | **~$230–340/mo** |
 
 ---
 
@@ -159,10 +159,14 @@ gh variable set AWS_ARTIFACTS_BUCKET --repo trietvuive/DuckChess --body $vars.AW
 
 ### Ephemeral GPU NNUE Training (`.github/workflows/aws-train.yml`)
 
-- GitHub → **Actions** → **AWS NNUE Train** → **Run workflow**.
-- Choose `ref`, `superbatches`, `s3_dataset_key`, `instance_type` (`g5.xlarge`), `use_spot` (`true` with On-Demand fallback), and `max_hours` (`5`).
-- Launches from `duckchess-train-worker`, caches datasets in `s3://<bucket>/datasets/`, uploads intermediate checkpoints to `s3://<bucket>/checkpoints/<run-id>/` (auto-expired after 60 days), uploads trained `net.bin` to `s3://<bucket>/models/<run-id>/` and as a GitHub Actions artifact, and always terminates the GPU instance on completion or failure.
-- **Note**: New AWS accounts often default to `0` vCPUs for GPU instances—ensure your `us-east-1` Service Quotas for **Running On-Demand G and VT instances** (`L-DB2E81BA`) and **All G and VT Spot Instance Requests** (`L-3819A6DF`) are at least `4` vCPUs before launching `g5.xlarge`.
+- GitHub → **Actions** → **AWS GPU NNUE Training** → **Run workflow**.
+- Choose `ref`, `superbatches`, `s3_dataset_prefix` (default `datasets/test80-2024/`), `validation_dataset_key` (default `datasets/test80-2024-val.binpack`), `buffer_mb` (default `6144` MiB), `resume_run_id` (optional previous run ID to resume via `--resume`), `instance_type` (default `g6.2xlarge`), `fallback_instance_type` (default `g5.2xlarge`), `use_spot` (`true`: tries Spot `g6.2xlarge` → Spot `g5.2xlarge` → On-Demand fallback if On-Demand quota is available), and `max_hours` (`5`).
+- Launches from `duckchess-train-worker`, auto-detects and uses the free **450 GB local NVMe instance store** (`/opt/dlami/nvme` or formats/mounts `/dev/nvme1n1` at `/mnt/nvme`, falling back cleanly to EBS if absent), syncs multi-month `.binpack.zst` datasets from `s3://<bucket>/datasets/test80-2024/` (auto-populating Jan–Apr 2024 + held-out May 2024 validation from HuggingFace `linrock/test80-2024` on first run and caching compressed `.zst` in S3 for ~$0.50–1/mo), and decompresses in parallel onto local NVMe.
+- Protects Spot runs against unexpected 2-minute AWS Spot reclamation with a background loop that syncs checkpoints to `s3://<bucket>/checkpoints/<run-id>/` every 10 minutes (60-day lifecycle TTL) and polls the EC2 IMDSv2 Spot interruption endpoint (`/latest/meta-data/spot/instance-action`) every 5 seconds to trigger an immediate emergency checkpoint + log upload. Interrupted runs can be resumed seamlessly by passing `resume_run_id`.
+- Uploads trained `net.bin`, logs, and summary to `s3://<bucket>/models/<run-id>/` and as a GitHub Actions artifact, and always terminates the GPU instance on completion or failure.
+- **AWS GPU Service Quotas (`us-east-1`)**:
+  - **All G and VT Spot Instance Requests (`L-3819A6DF`)**: Approved at **`8` vCPUs** — fits 1× `g6.2xlarge` (NVIDIA L4, 8 vCPUs) or 1× `g5.2xlarge` (NVIDIA A10G, 8 vCPUs) Spot worker.
+  - **Running On-Demand G and VT instances (`L-DB2E81BA`)**: Optional for On-Demand fallback (requires `>= 8` vCPUs for `g6.2xlarge`/`g5.2xlarge`, or `>= 4` vCPUs for `g6.xlarge`/`g5.xlarge`). When `L-DB2E81BA` is `0`, the workflow relies on Spot `g6.2xlarge` with automatic Spot `g5.2xlarge` fallback.
 
 ---
 

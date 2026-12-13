@@ -80,12 +80,12 @@ resource "aws_launch_template" "sprt" {
 }
 
 # ------------------------------------------------------------------------------
-# Launch Template 2: Ephemeral NVIDIA A10G GPU NNUE Training Worker
+# Launch Template 2: Ephemeral NVIDIA L4 / A10G GPU NNUE Training Worker
 # ------------------------------------------------------------------------------
 
 resource "aws_launch_template" "train" {
   name                                 = "duckchess-train-worker"
-  description                          = "Ephemeral NVIDIA A10G GPU worker for DuckChess CUDA NNUE training"
+  description                          = "Ephemeral NVIDIA GPU worker (default g6.2xlarge L4, g5.2xlarge A10G fallback) for DuckChess CUDA NNUE training"
   image_id                             = data.aws_ssm_parameter.dlami_gpu_ubuntu_2204.value
   instance_type                        = var.train_instance_type
   instance_initiated_shutdown_behavior = "terminate"
