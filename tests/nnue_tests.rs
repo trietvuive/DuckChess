@@ -741,3 +741,391 @@ fn tt_static_eval_is_rule50_invariant() {
         expected_hm50
     );
 }
+
+#[test]
+fn nnue_v2_king_buckets_mirror_symmetry_and_output_buckets() {
+    // 1. Verify horizontal mirror flag and symmetric king bucket lookup on all 64 squares.
+    for sq_idx in 0..64u32 {
+        let sq = Square::new(sq_idx);
+        let mirrored_sq = Square::new(sq_idx ^ 7);
+        assert_eq!(nnue::should_mirror(sq), (sq_idx % 8) >= 4);
+        assert_eq!(
+            nnue::king_bucket(sq, Color::White),
+            nnue::king_bucket(mirrored_sq, Color::White),
+            "White king bucket must be horizontally symmetric for {sq:?}",
+        );
+        assert_eq!(
+            nnue::king_bucket(sq, Color::Black),
+            nnue::king_bucket(mirrored_sq, Color::Black),
+            "Black king bucket must be horizontally symmetric for {sq:?}",
+        );
+        // White on `sq` and Black on rank-flipped `sq ^ 56` share the exact same bucket.
+        let rank_flipped = Square::new(sq_idx ^ 56);
+        assert_eq!(
+            nnue::king_bucket(sq, Color::White),
+            nnue::king_bucket(rank_flipped, Color::Black),
+        );
+    }
+
+    // Spot-check all 8 buckets on rank 1..8.
+    assert_eq!(nnue::king_bucket(Square::A1, Color::White), 0);
+    assert_eq!(nnue::king_bucket(Square::H1, Color::White), 0);
+    assert_eq!(nnue::king_bucket(Square::B1, Color::White), 1);
+    assert_eq!(nnue::king_bucket(Square::G1, Color::White), 1);
+    assert_eq!(nnue::king_bucket(Square::C1, Color::White), 2);
+    assert_eq!(nnue::king_bucket(Square::F1, Color::White), 2);
+    assert_eq!(nnue::king_bucket(Square::D1, Color::White), 3);
+    assert_eq!(nnue::king_bucket(Square::E1, Color::White), 3);
+    assert_eq!(nnue::king_bucket(Square::A2, Color::White), 4);
+    assert_eq!(nnue::king_bucket(Square::G2, Color::White), 4);
+    assert_eq!(nnue::king_bucket(Square::C2, Color::White), 5);
+    assert_eq!(nnue::king_bucket(Square::E2, Color::White), 5);
+    assert_eq!(nnue::king_bucket(Square::D3, Color::White), 6);
+    assert_eq!(nnue::king_bucket(Square::F4, Color::White), 6);
+    assert_eq!(nnue::king_bucket(Square::A5, Color::White), 7);
+    assert_eq!(nnue::king_bucket(Square::H8, Color::White), 7);
+
+    // 2. Verify all 8 MaterialCount::<8> output buckets across piece counts 2..=32.
+    for pc in 2..=32usize {
+        let bucket = nnue::output_bucket(pc);
+        assert_eq!(bucket, (pc - 2) / 4);
+        assert!(bucket < nnue::OUTPUT_BUCKETS);
+    }
+
+    // 3. Exact horizontal-flip evaluation symmetry: flipping every piece left-right (`sq ^ 7`)
+    //    must yield the exact same NNUE score, including across the D/E mirror boundary.
+    let pairs = [
+        (
+            "6k1/5ppp/8/3N4/4P3/8/5PPP/6K1 w - - 0 1",
+            "1k6/ppp5/8/4N3/3P4/8/PPP5/1K6 w - - 0 1",
+        ),
+        (
+            "2kr3r/ppp2ppp/2n1bn2/3q4/3P4/2N1BN2/PPP2PPP/R2Q1RK1 b - - 0 10",
+            "r3rk2/ppp2ppp/2nb1n2/4q3/4P3/2NB1N2/PPP2PPP/1KR1Q2R b - - 0 10",
+        ),
+        (
+            "4k3/8/8/8/4P3/8/8/4K3 w - - 0 1",
+            "3k4/8/8/8/3P4/8/8/3K4 w - - 0 1",
+        ),
+    ];
+    for (orig_fen, flipped_fen) in pairs {
+        let orig = chess(orig_fen);
+        let flipped = chess(flipped_fen);
+        assert_eq!(
+            nnue::evaluate(&orig),
+            nnue::evaluate(&flipped),
+            "horizontal mirror symmetry failed: {orig_fen} vs {flipped_fen}",
+        );
+    }
+}
+
+#[test]
+fn nnue_v2_saved_format_byte_round_trip() {
+    // Reject wrong payload sizes (including legacy v1 394,816-byte net.bin).
+    assert!(nnue::NnueWeights::from_bytes(&[]).is_err());
+    assert!(nnue::NnueWeights::from_bytes(&vec![0u8; 394_816]).is_err());
+    assert!(nnue::NnueWeights::from_bytes(&vec![0u8; nnue::V2_PAYLOAD_BYTES - 1]).is_err());
+    assert!(nnue::NnueWeights::from_bytes(&vec![0u8; nnue::V2_PADDED_BYTES + 1]).is_err());
+
+    // Build synthetic pre-folded float weights matching bullet_lib's ModelWeights shapes:
+    //   l0w: (HIDDEN_SIZE x TOTAL_INPUTS) col-major -> TOTAL_INPUTS * HIDDEN_SIZE
+    //   l0f: (HIDDEN_SIZE x INPUT_SIZE)   col-major -> INPUT_SIZE * HIDDEN_SIZE
+    //   l0b: (HIDDEN_SIZE x 1)
+    //   l1w: (OUTPUT_BUCKETS x 2*HIDDEN_SIZE) col-major -> element (ob, j) at OUTPUT_BUCKETS * j + ob
+    //   l1b: (OUTPUT_BUCKETS x 1)
+    let l0w: Vec<f32> = (0..nnue::TOTAL_INPUTS * nnue::HIDDEN_SIZE)
+        .map(|i| (((i * 29 + 7) % 199) as f32 - 99.0) * 0.004)
+        .collect();
+    let l0f: Vec<f32> = (0..nnue::INPUT_SIZE * nnue::HIDDEN_SIZE)
+        .map(|i| (((i * 13 + 3) % 181) as f32 - 90.0) * 0.003)
+        .collect();
+    let l0b: Vec<f32> = (0..nnue::HIDDEN_SIZE)
+        .map(|h| 0.30 + ((h % 23) as f32 - 11.0) * 0.015)
+        .collect();
+    let l1w_col_major: Vec<f32> = (0..nnue::OUTPUT_BUCKETS * 2 * nnue::HIDDEN_SIZE)
+        .map(|i| (((i * 31 + 11) % 241) as f32 - 120.0) * 0.01)
+        .collect();
+    let l1b: Vec<f32> = (0..nnue::OUTPUT_BUCKETS)
+        .map(|ob| (ob as f32 - 3.5) * 0.25)
+        .collect();
+
+    // Serialize using the exact SavedFormat pipeline from train_nnue.rs:
+    //   l0w = round((l0w + l0f.repeat(NUM_KING_BUCKETS)) * QA) as i16
+    //   l0b = round(l0b * QA) as i16
+    //   l1w = round(transpose(l1w_col_major) * QB) as i16
+    //   l1b = round(l1b * (QA * QB)) as i32
+    let mut unpadded = Vec::with_capacity(nnue::V2_PADDED_BYTES);
+
+    for feat in 0..nnue::TOTAL_INPUTS {
+        let base_feat = feat % nnue::INPUT_SIZE;
+        for h in 0..nnue::HIDDEN_SIZE {
+            let folded = l0w[feat * nnue::HIDDEN_SIZE + h] + l0f[base_feat * nnue::HIDDEN_SIZE + h];
+            let q = (f64::from(folded) * f64::from(nnue::QA)).round() as i16;
+            unpadded.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    for &b in &l0b {
+        let q = (f64::from(b) * f64::from(nnue::QA)).round() as i16;
+        unpadded.extend_from_slice(&q.to_le_bytes());
+    }
+    for ob in 0..nnue::OUTPUT_BUCKETS {
+        for j in 0..(2 * nnue::HIDDEN_SIZE) {
+            let w = l1w_col_major[nnue::OUTPUT_BUCKETS * j + ob];
+            let q = (f64::from(w) * f64::from(nnue::QB)).round() as i16;
+            unpadded.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    let bias_scale = f64::from(i32::from(nnue::QA) * i32::from(nnue::QB));
+    for &b in &l1b {
+        let q = (f64::from(b) * bias_scale).round() as i32;
+        unpadded.extend_from_slice(&q.to_le_bytes());
+    }
+    assert_eq!(unpadded.len(), nnue::V2_PAYLOAD_BYTES);
+
+    // Build bullet-padded copy (64-byte aligned with repeating "bullet" pad bytes).
+    let mut padded = unpadded.clone();
+    let pad_chs = *b"bullet";
+    let pad_needed = nnue::V2_PADDED_BYTES - unpadded.len();
+    for i in 0..pad_needed {
+        padded.push(pad_chs[i % pad_chs.len()]);
+    }
+    assert_eq!(padded.len(), nnue::V2_PADDED_BYTES);
+
+    let weights_unpadded = nnue::NnueWeights::from_bytes(&unpadded).unwrap();
+    let weights_padded = nnue::NnueWeights::from_bytes(&padded).unwrap();
+    assert_eq!(weights_unpadded, weights_padded);
+    assert!(weights_padded.l1w_fits_i16());
+
+    // Flip one l1w entry to 129 (> 128) and verify l1w_fits_i16 detects it.
+    let l1w_offset = nnue::TOTAL_INPUTS * nnue::HIDDEN_SIZE * 2 + nnue::HIDDEN_SIZE * 2;
+    let mut wide_l1w = padded.clone();
+    wide_l1w[l1w_offset..l1w_offset + 2].copy_from_slice(&129i16.to_le_bytes());
+    assert!(
+        !nnue::NnueWeights::from_bytes(&wide_l1w)
+            .unwrap()
+            .l1w_fits_i16()
+    );
+
+    // Reference forward pass across all 8 king buckets, both mirror states, both turns,
+    // and all 8 output buckets (2..=32 pieces).
+    let test_fens = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", // 32 pcs (ob 7), b3 mir
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1", // 32 pcs, Black
+        "2kr3r/ppp2ppp/2n1bn2/3q4/3P4/2N1BN2/PPP2PPP/R2Q1RK1 w - - 0 10", // 26 pcs (ob 6), b1/b2
+        "r2q1rk1/pp2bppp/2n1bn2/3p4/3P4/2N1BN2/PP2BPPP/R2Q1RK1 b - - 0 10", // 24 pcs (ob 5)
+        "r2qk2r/pp3ppp/2n2n2/8/8/2N2N2/PP3PPP/R2QK2R w KQkq - 0 1", // 20 pcs (ob 4)
+        "4rk2/pp3ppp/8/8/8/8/PP3PPP/R4RK1 b - - 0 1",               // 15 pcs (ob 3)
+        "7k/5ppp/8/8/8/8/5PPP/K7 w - - 0 1",                        // 8 pcs (ob 1), b0 unmir/mir
+        "6k1/5p2/8/8/8/8/1K3P2/8 b - - 0 1",                        // 4 pcs (ob 0), b4/b1
+        "8/4k3/8/8/8/2K5/4P3/8 w - - 0 1",                          // 3 pcs (ob 0), b6/b5
+        "8/8/2k5/4K3/8/8/8/8 w - - 0 1",                            // 2 pcs (ob 0), b7/b6
+    ];
+
+    for fen in test_fens {
+        let pos = chess(fen);
+        let board = pos.board();
+        let w_king = board.king_of(Color::White).unwrap();
+        let b_king = board.king_of(Color::Black).unwrap();
+
+        let mut acc_w = [0i16; nnue::HIDDEN_SIZE];
+        let mut acc_b = [0i16; nnue::HIDDEN_SIZE];
+        for h in 0..nnue::HIDDEN_SIZE {
+            let qb = (f64::from(l0b[h]) * f64::from(nnue::QA)).round() as i16;
+            acc_w[h] = qb;
+            acc_b[h] = qb;
+        }
+
+        for sq in board.occupied() {
+            let p = board.piece_at(sq).unwrap();
+            let wf = nnue::feature_index(p.role, p.color, sq, w_king, Color::White);
+            let bf = nnue::feature_index(p.role, p.color, sq, b_king, Color::Black);
+            let wf_base = wf % nnue::INPUT_SIZE;
+            let bf_base = bf % nnue::INPUT_SIZE;
+            for h in 0..nnue::HIDDEN_SIZE {
+                let qw = (f64::from(
+                    l0w[wf * nnue::HIDDEN_SIZE + h] + l0f[wf_base * nnue::HIDDEN_SIZE + h],
+                ) * f64::from(nnue::QA))
+                .round() as i16;
+                let qb = (f64::from(
+                    l0w[bf * nnue::HIDDEN_SIZE + h] + l0f[bf_base * nnue::HIDDEN_SIZE + h],
+                ) * f64::from(nnue::QA))
+                .round() as i16;
+                acc_w[h] = acc_w[h].wrapping_add(qw);
+                acc_b[h] = acc_b[h].wrapping_add(qb);
+            }
+        }
+
+        let (us, them) = match pos.turn() {
+            Color::White => (&acc_w, &acc_b),
+            Color::Black => (&acc_b, &acc_w),
+        };
+        let ob = (board.occupied().count() - 2) / 4;
+
+        let mut dot = 0i64;
+        for h in 0..nnue::HIDDEN_SIZE {
+            let w_us = (f64::from(l1w_col_major[nnue::OUTPUT_BUCKETS * h + ob])
+                * f64::from(nnue::QB))
+            .round() as i16;
+            let w_them =
+                (f64::from(l1w_col_major[nnue::OUTPUT_BUCKETS * (nnue::HIDDEN_SIZE + h) + ob])
+                    * f64::from(nnue::QB))
+                .round() as i16;
+            let cu = i64::from(us[h].clamp(0, nnue::QA));
+            let ct = i64::from(them[h].clamp(0, nnue::QA));
+            dot += cu * cu * i64::from(w_us) + ct * ct * i64::from(w_them);
+        }
+        let bias = (f64::from(l1b[ob]) * bias_scale).round() as i32;
+        let raw = dot + i64::from(bias) * i64::from(nnue::QA);
+        let divisor = i64::from(nnue::QA) * i64::from(nnue::QA) * i64::from(nnue::QB);
+        let expected = ((raw * i64::from(nnue::EVAL_SCALE)) / divisor) as i32;
+
+        assert_eq!(
+            weights_padded.evaluate(&pos),
+            expected,
+            "byte round-trip mismatch on {fen}",
+        );
+    }
+}
+
+#[test]
+fn accumulator_stack_finny_king_bucket_crossings_and_mirror_flips() {
+    let ev = nnue_eval();
+
+    // Warm the Finny table on one position, then reset() onto an open board where both kings
+    // walk across EVERY king bucket (0..8) and across the horizontal mirror boundary (D <-> E).
+    let warmup = chess("r3k2r/pp3ppp/2n2n2/3pp3/3PP3/2N2N2/PP3PPP/R3K2R w KQkq - 0 1");
+    let mut stack = nnue::AccumulatorStack::new(&warmup);
+    assert_eq!(stack.evaluate(&warmup), ev.evaluate(&warmup));
+
+    let walk_root = chess("4k3/p7/8/5p2/8/8/7P/4K3 w - - 0 1");
+    stack.reset(&walk_root);
+    assert_eq!(stack.evaluate(&walk_root), ev.evaluate(&walk_root));
+
+    let valid_seq = [
+        "e1d1", // W: b3 mir -> b3 unmir (mirror flip)
+        "e8f8", // B: b3 mir -> b2 mir
+        "d1c1", // W: b3 -> b2
+        "f8g8", // B: b2 -> b1
+        "c1b1", // W: b2 -> b1
+        "g8h8", // B: b1 -> b0
+        "b1a1", // W: b1 -> b0
+        "h8h7", // B: b0 -> b4
+        "a1a2", // W: b0 -> b4
+        "h7g6", // B: b4 -> b6
+        "a2b3", // W: b4 -> b6
+        "g6f7", // B: b6 -> b5
+        "b3c2", // W: b6 -> b5
+        "f7e6", // B: b5 -> b6
+        "c2d3", // W: b5 -> b6
+        "e6d5", // B: b6 mir -> b6 unmir (mirror flip!)
+        "d3e3", // W: b6 unmir -> b6 mir (mirror flip!)
+        "d5c4", // B: b6 -> b7
+        "e3f4", // W: b6 -> b6 (incremental)
+        "c4b4", // B: b7 -> b7 (incremental)
+        "f4f5", // W: b6 -> b7 (captures pawn on f5!)
+        "b4b3", // B: b7 -> b7 (incremental)
+    ];
+
+    let mut pos = walk_root;
+    let mut history = vec![pos.clone()];
+
+    for (ply, uci_str) in valid_seq.iter().enumerate() {
+        let mv = uci_str.parse::<UciMove>().unwrap().to_move(&pos).unwrap();
+        let next = pos.clone().play(&mv).unwrap();
+        stack.push_move(&pos, &mv);
+        pos = next;
+        history.push(pos.clone());
+
+        // Skip evaluating every 3rd ply to exercise lazy multi-ply king-bucket refreshes.
+        if ply % 3 != 1 {
+            assert_eq!(
+                stack.evaluate(&pos),
+                ev.evaluate(&pos),
+                "Finny king-walk mismatch at ply {} ({uci_str})",
+                ply + 1,
+            );
+        }
+    }
+
+    // Pop all the way back, evaluating every previously skipped ply as well.
+    for ply in (0..valid_seq.len()).rev() {
+        stack.pop();
+        assert_eq!(
+            stack.evaluate(&history[ply]),
+            ev.evaluate(&history[ply]),
+            "Finny king-walk mismatch after pop to ply {ply}",
+        );
+    }
+}
+
+#[test]
+fn accumulator_stack_chess960_castling_matches_full_eval() {
+    let ev = nnue_eval();
+
+    // Chess960 positions exercising tricky castling edge cases:
+    // 1. King starts on c1/c8 (queenside castle keeps king on c1/c8 -> king == king_to!)
+    //    and rook on d1/d8 (queenside castle keeps rook on d1/d8 or swaps!).
+    // 2. King starts on d1/d8 (kingside castle crosses mirror D->G; queenside crosses D->C).
+    // 3. King starts on f1/f8 (queenside castle crosses mirror F->C; kingside F->G).
+    // 4. King on b1/b8 with rook on a1/a8 (queenside castle moves king right B->C, rook A->D).
+    let fens_960 = [
+        "r1k2r2/pppppppp/8/8/8/8/PPPPPPPP/R1K2R2 w AFaf - 0 1",
+        "1r1k1r2/pppppppp/8/8/8/8/PPPPPPPP/1R1K1R2 w BFbf - 0 1",
+        "r4k1r/pppppppp/8/8/8/8/PPPPPPPP/R4K1R w AHah - 0 1",
+        "rk5r/pppppppp/8/8/8/8/PPPPPPPP/RK5R w AHah - 0 1",
+        "2r2kr1/pppppppp/8/8/8/8/PPPPPPPP/2R2KR1 b CGcg - 0 1",
+    ];
+
+    let mut total_castles = 0usize;
+    for fen in fens_960 {
+        let root: Chess = fen
+            .parse::<Fen>()
+            .unwrap()
+            .into_position(CastlingMode::Chess960)
+            .unwrap();
+        let mut stack = nnue::AccumulatorStack::new(&root);
+        assert_eq!(stack.evaluate(&root), ev.evaluate(&root));
+
+        let castle_moves: Vec<Move> = root
+            .legal_moves()
+            .into_iter()
+            .filter(|m| matches!(m, Move::Castle { .. }))
+            .collect();
+        assert!(
+            !castle_moves.is_empty(),
+            "expected Chess960 castling moves in {fen}",
+        );
+
+        for cm in &castle_moves {
+            total_castles += 1;
+            let p1 = root.clone().play(cm).unwrap();
+            stack.push_move(&root, cm);
+
+            // Exercise both lazy 2-ply follow-up (including opponent's Chess960 castling)
+            // and direct evaluation after popping back to ply 1.
+            for m2 in p1.legal_moves().into_iter().take(12) {
+                let p2 = p1.clone().play(&m2).unwrap();
+                stack.push_move(&p1, &m2);
+                assert_eq!(
+                    stack.evaluate(&p2),
+                    ev.evaluate(&p2),
+                    "Chess960 2-ply mismatch on {fen}: {cm:?} -> {m2:?}",
+                );
+                stack.pop();
+            }
+
+            assert_eq!(
+                stack.evaluate(&p1),
+                ev.evaluate(&p1),
+                "Chess960 1-ply mismatch on {fen}: {cm:?}",
+            );
+            stack.pop();
+        }
+        assert_eq!(stack.evaluate(&root), ev.evaluate(&root));
+    }
+
+    assert!(
+        total_castles >= 8,
+        "expected >= 8 Chess960 castling transitions, got {total_castles}",
+    );
+}

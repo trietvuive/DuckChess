@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Autotrain: download full-distribution Stockfish binpack -> train NNUE -> install net.bin -> rebuild engine
+# Autotrain: download full-distribution Stockfish binpack -> train v2 NNUE -> install net.bin -> rebuild engine
+#
+# Architecture: (768x8 -> 512)x2 -> 8 SCReLU (ChessBucketsMirrored + factoriser, MaterialCount<8>, power=2.5)
 #
 # Usage:
-#   ./scripts/train.sh --backend cuda                           # train with CUDA + defaults
-#   ./scripts/train.sh --backend rocm --superbatches 400        # train with AMD ROCm
-#   ./scripts/train.sh --backend metal                          # train on Apple Silicon
-#   ./scripts/train.sh --backend cuda --data path/to/file.binpack
+#   ./scripts/train.sh --backend cuda                                         # train with CUDA + defaults
+#   ./scripts/train.sh --backend rocm --superbatches 400 --buffer-mb 4096     # train with AMD ROCm
+#   ./scripts/train.sh --backend metal                                        # train on Apple Silicon
+#   ./scripts/train.sh --backend cuda --data data/ --val-data data/val.binpack
+#   ./scripts/train.sh --backend cuda --resume checkpoints/duckchess_nnue-120
 #   ./scripts/train.sh --plot checkpoints/duckchess_nnue-400/log.txt
 #
 # Environment variables (optional):
@@ -34,18 +37,23 @@ usage() {
 Usage: ./scripts/train.sh [--backend cuda|rocm|metal] [train_nnue options...]
 
 Downloads a full-distribution Stockfish binpack (linrock/test80-2024) unless
---data is provided, trains the DuckChess NNUE using bullet_lib on GPU, installs
-the latest checkpoint's quantised.bin into src/engine/eval/nnue/net.bin, and
-rebuilds duck_chess.
+--data is provided, trains the DuckChess v2 (768x8 -> 512)x2 -> 8 SCReLU NNUE
+using bullet_lib on GPU, installs the latest checkpoint's quantised.bin into
+src/engine/eval/nnue/net.bin, and rebuilds duck_chess.
 
 Options:
-  --backend <name>  GPU backend: cuda, rocm, or metal (auto-detected if omitted)
-  --plot <log.txt>  Plot loss curve from a training log (no GPU SDK required)
-  -h, --help        Show this help (use `cargo run --bin train_nnue --features train -- --help`
-                    for all train_nnue flags)
+  --backend <name>     GPU backend: cuda, rocm, or metal (auto-detected if omitted)
+  --val-data <path>    Held-out validation .binpack file or directory
+  --resume <dir>       Resume weights & optimiser state from a checkpoint directory
+  --buffer-mb <n>      Shuffle buffer size in MiB (e.g. 4096-8192 on GPU servers)
+  --plot <log.txt>     Plot loss curve from a training log (no GPU SDK required)
+  -h, --help           Show this help (use `cargo run --bin train_nnue --features train -- --help`
+                       for all train_nnue flags)
 
 Examples:
   ./scripts/train.sh --backend cuda
+  ./scripts/train.sh --backend cuda --data data/ --val-data val.binpack --buffer-mb 6144
+  ./scripts/train.sh --backend cuda --resume checkpoints/duckchess_nnue-120
   ./scripts/train.sh --backend rocm --superbatches 400 --threads 8
   ./scripts/train.sh --backend metal --data /path/to/custom.binpack
   ./scripts/train.sh --plot checkpoints/duckchess_nnue-400/log.txt
@@ -228,7 +236,7 @@ fi
 
 echo ""
 echo "=============================================================="
-echo "  NNUE Training"
+echo "  NNUE v2 Training: (768x8 -> 512)x2 -> 8 SCReLU"
 echo "  backend: $BACKEND (--features $FEATURE)"
 if [[ "$HAS_THREADS_ARG" -eq 0 ]]; then
     echo "  threads: $THREADS"
