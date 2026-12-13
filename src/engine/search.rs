@@ -8,6 +8,7 @@ mod pv;
 mod searcher;
 mod see;
 mod types;
+mod zobrist;
 
 pub use crate::engine::tt::{DEFAULT_HASH_MB, MAX_HASH_MB, MIN_HASH_MB};
 pub use movegen::generate_captures;

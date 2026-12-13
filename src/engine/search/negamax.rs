@@ -29,6 +29,7 @@ use super::types::{
     DRAW_SCORE, INFINITY, MATE_SCORE, MATE_THRESHOLD, MAX_PLY, PonderControl, score_from_tt,
     score_to_tt,
 };
+use super::zobrist::{next_hash, next_null_hash};
 
 const EVAL_NONE: i32 = -INFINITY - 1;
 
@@ -473,11 +474,12 @@ impl SearchWorker {
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
 
             let gives_check = fast_gives_check(pos, &mv);
+            let child_hash = next_hash(pos, root_hash, &mv);
+            self.tt.prefetch(child_hash);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(&mv);
             debug_assert_eq!(gives_check, child_pos.is_check());
-            let child_hash = position_hash(&child_pos);
-            self.tt.prefetch(child_hash);
+            debug_assert_eq!(child_hash, position_hash(&child_pos));
             self.hash_stack.push(child_hash);
             self.move_stack[0] = Some(prev_move_of(side, &mv));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
@@ -656,6 +658,7 @@ impl SearchWorker {
             self.evaluate_current(pos)
         };
 
+        let root_hash = self.hash_stack[self.root_history_len];
         let mut max_score = best_score;
 
         for mv in root_moves {
@@ -669,11 +672,12 @@ impl SearchWorker {
             let threshold = max_score.saturating_sub(window).max(-INFINITY + 1);
 
             let gives_check = fast_gives_check(pos, mv);
+            let child_hash = next_hash(pos, root_hash, mv);
+            self.tt.prefetch(child_hash);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
             debug_assert_eq!(gives_check, child_pos.is_check());
-            let child_hash = position_hash(&child_pos);
-            self.tt.prefetch(child_hash);
+            debug_assert_eq!(child_hash, position_hash(&child_pos));
             self.hash_stack.push(child_hash);
             self.move_stack[0] = Some(prev_move_of(side, mv));
             self.plies_from_null[1] = self.plies_from_null[0] + 1;
@@ -924,41 +928,44 @@ impl SearchWorker {
             && beta.abs() < MATE_THRESHOLD
             && eval >= beta
             && has_non_pawn_material(pos)
-            && let Ok(null_pos) = pos.clone().swap_turn()
         {
-            let reduction = 3 + depth / 4 + ((eval - beta) / (200 * self.margin_scale)).clamp(0, 3);
-            let null_depth = (depth - 1 - reduction).max(0);
-            let null_hash = position_hash(&null_pos);
+            let null_hash = next_null_hash(pos, hash);
             self.tt.prefetch(null_hash);
-            self.hash_stack.push(null_hash);
-            self.move_stack[ply] = None;
-            self.plies_from_null[ply + 1] = 0;
-            self.singular_exts[ply + 1] = self.singular_exts[ply];
-            self.push_nnue_null();
+            if let Ok(null_pos) = pos.clone().swap_turn() {
+                debug_assert_eq!(null_hash, position_hash(&null_pos));
+                let reduction =
+                    3 + depth / 4 + ((eval - beta) / (200 * self.margin_scale)).clamp(0, 3);
+                let null_depth = (depth - 1 - reduction).max(0);
+                self.hash_stack.push(null_hash);
+                self.move_stack[ply] = None;
+                self.plies_from_null[ply + 1] = 0;
+                self.singular_exts[ply + 1] = self.singular_exts[ply];
+                self.push_nnue_null();
 
-            let null_score = -self.negamax(
-                &null_pos,
-                null_depth,
-                -beta,
-                -beta + 1,
-                ply + 1,
-                false,
-                false,
-                false,
-            );
+                let null_score = -self.negamax(
+                    &null_pos,
+                    null_depth,
+                    -beta,
+                    -beta + 1,
+                    ply + 1,
+                    false,
+                    false,
+                    false,
+                );
 
-            self.pop_nnue();
-            self.hash_stack.pop();
+                self.pop_nnue();
+                self.hash_stack.pop();
 
-            if self.aborted {
-                return 0;
-            }
-            if null_score >= beta {
-                return if null_score >= MATE_THRESHOLD {
-                    beta
-                } else {
-                    null_score
-                };
+                if self.aborted {
+                    return 0;
+                }
+                if null_score >= beta {
+                    return if null_score >= MATE_THRESHOLD {
+                        beta
+                    } else {
+                        null_score
+                    };
+                }
             }
         }
 
@@ -1049,11 +1056,12 @@ impl SearchWorker {
 
             let new_depth = (depth - 1 + extension).max(0);
             let gives_check = fast_gives_check(pos, mv);
+            let child_hash = next_hash(pos, hash, mv);
+            self.tt.prefetch(child_hash);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
             debug_assert_eq!(gives_check, child_pos.is_check());
-            let child_hash = position_hash(&child_pos);
-            self.tt.prefetch(child_hash);
+            debug_assert_eq!(child_hash, position_hash(&child_pos));
             self.hash_stack.push(child_hash);
             self.move_stack[ply] = Some(prev_move_of(side, mv));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
@@ -1236,11 +1244,12 @@ impl SearchWorker {
                 }
             }
 
+            let child_hash = next_hash(pos, hash, mv);
+            self.tt.prefetch(child_hash);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
             debug_assert_eq!(gives_check, child_pos.is_check());
-            let child_hash = position_hash(&child_pos);
-            self.tt.prefetch(child_hash);
+            debug_assert_eq!(child_hash, position_hash(&child_pos));
             self.hash_stack.push(child_hash);
             self.move_stack[ply] = Some(prev_move_of(side, mv));
             self.plies_from_null[ply + 1] = self.plies_from_null[ply] + 1;
@@ -1632,11 +1641,12 @@ impl SearchWorker {
             }
 
             let gives_check = fast_gives_check(pos, mv);
+            let child_hash = next_hash(pos, hash, mv);
+            self.tt.prefetch(child_hash);
             let mut child_pos = pos.clone();
             child_pos.play_unchecked(mv);
             debug_assert_eq!(gives_check, child_pos.is_check());
-            let child_hash = position_hash(&child_pos);
-            self.tt.prefetch(child_hash);
+            debug_assert_eq!(child_hash, position_hash(&child_pos));
             self.push_nnue_move(pos, mv);
 
             let score = -self.quiescence(
