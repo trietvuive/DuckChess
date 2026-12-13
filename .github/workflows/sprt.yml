@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       base_ref:
-        description: Baseline git ref (default: merge-base with origin/master)
+        description: "Baseline git ref (default: merge-base with origin/master)"
         type: string
         default: ""
       rounds:

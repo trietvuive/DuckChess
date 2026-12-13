@@ -7,7 +7,12 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY src/ src/
 
-RUN cargo build --release --bin duck_chess
+# Pass --target <host-triple> so RUSTFLAGS (e.g. -C target-cpu=x86-64-v4 for AWS c7a Zen 4)
+# applies only to target crates/binaries and not host build scripts (build.rs), preventing
+# SIGILL on non-AVX-512 build hosts such as GitHub Actions AMD EPYC 7763 runners.
+RUN HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')" && \
+    cargo build --release --target "${HOST_TARGET}" --bin duck_chess && \
+    cp "target/${HOST_TARGET}/release/duck_chess" /build/duck_chess
 
 # -------------------------------------------------------------------
 
@@ -27,7 +32,7 @@ RUN git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git . &&
 
 RUN useradd -m -u 10001 bot && mkdir -p /app/engines
 
-COPY --from=builder /build/target/release/duck_chess /app/engines/duck_chess
+COPY --from=builder /build/duck_chess /app/engines/duck_chess
 COPY config.docker.yml /app/config.yml.template
 COPY scripts/configure_bot.py /app/configure_bot.py
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
