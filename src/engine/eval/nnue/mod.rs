@@ -158,8 +158,7 @@ impl NnueWeights {
 
         let l1w_fits_i16 = out_weights
             .iter()
-            .flatten()
-            .all(|&w| (-128..=128).contains(&w));
+            .all(|bucket| simd::weights_fit_fast(bucket));
 
         Ok(Self {
             ft_weights,
@@ -313,8 +312,7 @@ fn fallback_v2_weights() -> NnueWeights {
 
     let l1w_fits_i16 = out_weights
         .iter()
-        .flatten()
-        .all(|&w| (-128..=128).contains(&w));
+        .all(|bucket| simd::weights_fit_fast(bucket));
 
     NnueWeights {
         ft_weights,
@@ -600,14 +598,16 @@ impl Accumulator {
         };
 
         let out_w = &weights.out_weights[bucket];
-        // Note: once `simd::screlu_dot_pair_fast` is merged from Phase 4A, dispatch
-        // `if weights.l1w_fits_i16` to `simd::screlu_dot_pair_fast` here.
-        let us_dot = simd::screlu_dot(us, &out_w[..HIDDEN_SIZE]);
-        let them_dot = simd::screlu_dot(them, &out_w[HIDDEN_SIZE..]);
+        let (us_w, them_w) = out_w.split_at(HIDDEN_SIZE);
+        let dot = if weights.l1w_fits_i16 {
+            simd::screlu_dot_pair_fast(us, them, us_w, them_w)
+        } else {
+            simd::screlu_dot_pair(us, them, us_w, them_w)
+        };
 
-        // us_dot and them_dot are at scale QA^2 * QB.
+        // dot is at scale QA^2 * QB.
         // out_bias[bucket] is at scale QA * QB — scale by QA to match.
-        let raw = us_dot + them_dot + i64::from(weights.out_bias[bucket]) * i64::from(QA);
+        let raw = dot + i64::from(weights.out_bias[bucket]) * i64::from(QA);
         let divisor = i64::from(QA) * i64::from(QA) * i64::from(QB);
         ((raw * i64::from(EVAL_SCALE)) / divisor) as i32
     }
@@ -740,15 +740,17 @@ impl FinnyTable {
                 &weights.ft_weights,
                 &added[..n_add],
             );
-        } else {
-            // Note: once `simd::add_sub_many` is merged from Phase 4A, replace these
-            // loops with a single-pass `simd::add_sub_many` update.
-            for &f in &added[..n_add] {
-                simd::vec_add_i16(&mut entry.acc, &weights.ft_weights[f]);
+        } else if n_add > 0 || n_rem > 0 {
+            const EMPTY: &[i16] = &[];
+            let mut add_slices = [EMPTY; 64];
+            let mut rem_slices = [EMPTY; 64];
+            for (dst_s, &f) in add_slices[..n_add].iter_mut().zip(&added[..n_add]) {
+                *dst_s = &weights.ft_weights[f];
             }
-            for &f in &removed[..n_rem] {
-                simd::vec_sub_i16(&mut entry.acc, &weights.ft_weights[f]);
+            for (dst_s, &f) in rem_slices[..n_rem].iter_mut().zip(&removed[..n_rem]) {
+                *dst_s = &weights.ft_weights[f];
             }
+            simd::add_sub_many(&mut entry.acc, &add_slices[..n_add], &rem_slices[..n_rem]);
         }
 
         *dst = entry.acc;
@@ -1410,5 +1412,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fast_and_safe_screlu_pair_dispatch_match_bit_for_bit() {
+        let pos = Chess::default();
+        let fast_w = default_weights().clone();
+        assert!(fast_w.l1w_fits_i16());
+
+        let mut safe_w = fast_w.clone();
+        safe_w.l1w_fits_i16 = false;
+        assert_eq!(fast_w.evaluate(&pos), safe_w.evaluate(&pos));
+
+        let e4 = Move::Normal {
+            role: Role::Pawn,
+            from: Square::E2,
+            capture: None,
+            to: Square::E4,
+            promotion: None,
+        };
+        let after_e4 = pos.play(&e4).unwrap();
+        assert_eq!(fast_w.evaluate(&after_e4), safe_w.evaluate(&after_e4));
     }
 }
